@@ -6,12 +6,17 @@
 #   test    cargo test
 #   clippy  strict Clippy (-D warnings)
 #   deny    cargo deny licenses
+#   advisories
+#           cargo deny advisories, which reads the RustSec database from the
+#           network; it runs only when named
 #   packages
 #           each package built alone (cargo check), so the workspace's
 #           feature unification cannot hide a missing feature edge
-# Without a stage it runs all of them, deny only when cargo-deny is installed.
+# Without a stage it runs all of them but advisories, deny only when
+# cargo-deny is installed.
 # CI runs fmt, test, clippy and deny, one stage per required check
-# (.github/workflows/ci.yml); packages runs locally.
+# (.github/workflows/ci.yml), and advisories on a schedule
+# (.github/workflows/advisories.yml); packages runs locally.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # The workspace's packages. Those with default features are also checked
@@ -55,6 +60,10 @@ stage_deny() {
     cargo deny --locked check licenses
 }
 
+stage_advisories() {
+    cargo deny --locked check advisories
+}
+
 if (($# == 0)); then
     set -- fmt test clippy
     set -- "$@" packages
@@ -62,8 +71,8 @@ if (($# == 0)); then
 fi
 for stage; do
     case $stage in
-        fmt|test|clippy|deny) "stage_$stage" ;;
+        fmt|test|clippy|deny|advisories) "stage_$stage" ;;
         packages) stage_packages ;;
-        *) printf 'unknown stage %s (fmt, test, clippy, deny or packages)\n' "$stage" >&2; exit 2 ;;
+        *) printf 'unknown stage %s (fmt, test, clippy, deny, advisories or packages)\n' "$stage" >&2; exit 2 ;;
     esac
 done

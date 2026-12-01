@@ -7,13 +7,16 @@ No QEMU checkout, Python, firmware, privileged hardware or cluster is required f
 ```sh
 cargo test --locked
 bash contrib/check-runtime.sh
-cargo deny --locked check advisories
+bash contrib/check-runtime.sh advisories
 ```
 
 The advisories check reads the RustSec database and the `[advisories]`
 section of `deny.toml`, which ignores only advisories reviewed as unreachable
 from qrab's code, each with its reason. Remove an entry once the upstream
-dependency moves to a patched release.
+dependency moves to a patched release. The `advisories` workflow runs the
+same check every day and when `Cargo.lock` or `deny.toml` changes on `main`;
+it is not a required check, so a new advisory does not block unrelated pull
+requests.
 
 The script also checks formatting and runs strict Clippy on the
 hand-written crates.

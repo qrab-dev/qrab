@@ -1,0 +1,50 @@
+# Checks the locked dependencies against the RustSec advisory database
+# (docs/testing.md). Advisories are published on their own schedule, so this
+# runs on a timer, and when Cargo.lock or deny.toml changes on main. It is
+# not a required check: a failed run means an advisory is waiting for a
+# dependency update, or for a reviewed entry in deny.toml's [advisories]
+# section.
+#
+# Only GitHub's own actions (actions/*) are used.
+name: advisories
+
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  push:
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - deny.toml
+      - .github/workflows/advisories.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: advisories
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # As in the ci workflow.
+  RUST_TOOLCHAIN: "1.97.1"
+
+jobs:
+  advisories:
+    name: advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      # Built from its crates.io source at a pinned version and lock file.
+      - name: Install cargo-deny
+        run: cargo install --locked cargo-deny@0.19.4
+      - run: bash contrib/check-runtime.sh advisories
