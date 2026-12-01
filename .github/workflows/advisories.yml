@@ -1,9 +1,10 @@
 # Checks the locked dependencies against the RustSec advisory database
 # (docs/testing.md). Advisories are published on their own schedule, so this
-# runs on a timer, and when Cargo.lock or deny.toml changes on main. It is
-# not a required check: a failed run means an advisory is waiting for a
-# dependency update, or for a reviewed entry in deny.toml's [advisories]
-# section.
+# runs on a timer, and when Cargo.lock or deny.toml changes on main. It also
+# runs on pull requests that change the lock file, deny.toml, the check
+# script or this workflow. It is still not a required check: a failed run
+# means an advisory is waiting for a dependency update, or for a reviewed
+# entry in deny.toml's [advisories] section.
 #
 # Only GitHub's own actions (actions/*) are used.
 name: advisories
@@ -16,6 +17,13 @@ on:
     paths:
       - Cargo.lock
       - deny.toml
+      - contrib/check-runtime.sh
+      - .github/workflows/advisories.yml
+  pull_request:
+    paths:
+      - Cargo.lock
+      - deny.toml
+      - contrib/check-runtime.sh
       - .github/workflows/advisories.yml
   workflow_dispatch:
 
@@ -23,7 +31,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: advisories
+  group: advisories-${{ github.ref }}
   cancel-in-progress: true
 
 env:
