@@ -277,12 +277,11 @@ impl Remote {
 }
 
 /// The manager answered with an error, so the connection is healthy.
-/// `Client` reports other manager errors as "control request failed (...)".
 fn is_refusal(error: &Error) -> bool {
     matches!(
         error,
-        Error::ShuttingDown | Error::PoweredOff | Error::Config(_)
-    ) || error.to_string().starts_with("control request failed")
+        Error::ShuttingDown | Error::PoweredOff | Error::Config(_) | Error::Refused { .. }
+    )
 }
 
 /// Where a management service reaches its VM.
@@ -508,5 +507,27 @@ impl Backend {
             Self::Local(control) => control.agent_update_status().await,
             Self::Socket(remote) => remote.agent_update_status().await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pod::socket::ErrorCode;
+
+    #[test]
+    fn a_refusal_is_told_by_its_variant_not_its_text() {
+        assert!(is_refusal(&Error::Refused {
+            code: ErrorCode::Unavailable,
+            message: "guest agent is busy".into(),
+        }));
+        assert!(is_refusal(&Error::ShuttingDown));
+        assert!(is_refusal(&Error::PoweredOff));
+        assert!(is_refusal(&Error::Config("bad argument".into())));
+        // A transport failure whose text happens to look like a refusal.
+        assert!(!is_refusal(&Error::Spawn(
+            "control request failed (Unavailable): no".into()
+        )));
+        assert!(!is_refusal(&Error::Spawn("control socket closed".into())));
     }
 }

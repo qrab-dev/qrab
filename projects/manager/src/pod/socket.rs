@@ -775,10 +775,10 @@ impl Client {
             (_, _, Some(error)) if error.code == ErrorCode::BadRequest => {
                 Err(Error::Config(error.message))
             }
-            (_, _, Some(error)) => Err(Error::Spawn(format!(
-                "control request failed ({:?}): {}",
-                error.code, error.message
-            ))),
+            (_, _, Some(error)) => Err(Error::Refused {
+                code: error.code,
+                message: error.message,
+            }),
             _ => Err(Error::Spawn("malformed control response".into())),
         }
     }
@@ -997,5 +997,55 @@ impl Follower {
             (None, None, Some(dropped)) => Ok(FollowFrame::QmpDropped(dropped)),
             _ => Err(Error::Spawn("malformed follow frame".into())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refusal(code: ErrorCode) -> Response {
+        Response {
+            v: VERSION,
+            id: Some(1),
+            error: Some(ErrorBody {
+                code,
+                message: "no".into(),
+            }),
+            ..Response::default()
+        }
+    }
+
+    #[test]
+    fn a_manager_error_keeps_its_code() {
+        for code in [ErrorCode::Unavailable, ErrorCode::Busy, ErrorCode::Other] {
+            let error = Client::result(1, refusal(code)).unwrap_err();
+            assert!(
+                matches!(&error, Error::Refused { code: got, message } if *got == code && message == "no"),
+                "{error:?}"
+            );
+        }
+        assert_eq!(
+            Client::result(1, refusal(ErrorCode::Unavailable))
+                .unwrap_err()
+                .to_string(),
+            "control request failed (Unavailable): no"
+        );
+    }
+
+    #[test]
+    fn errors_with_a_variant_of_their_own_keep_it() {
+        assert!(matches!(
+            Client::result(1, refusal(ErrorCode::ShuttingDown)),
+            Err(Error::ShuttingDown)
+        ));
+        assert!(matches!(
+            Client::result(1, refusal(ErrorCode::PoweredOff)),
+            Err(Error::PoweredOff)
+        ));
+        assert!(matches!(
+            Client::result(1, refusal(ErrorCode::BadRequest)),
+            Err(Error::Config(message)) if message == "no"
+        ));
     }
 }

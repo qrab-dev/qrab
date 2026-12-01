@@ -18,6 +18,14 @@ pub enum Error {
     /// a power-on request.
     #[error("VM is powered off")]
     PoweredOff,
+    /// The VM's manager answered a control request with an error that has no
+    /// variant of its own, such as `unavailable` or `busy`. The request
+    /// failed; the connection that carried it is healthy.
+    #[error("control request failed ({code:?}): {message}")]
+    Refused {
+        code: pod::socket::ErrorCode,
+        message: String,
+    },
     /// The guest agent answered, but its answer or the guest's state does
     /// not allow the request, or the answer breaks the manager's bounds on
     /// untrusted guest data.
