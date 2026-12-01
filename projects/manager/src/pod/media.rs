@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 
 pub const MEDIA_DEVICE: &str = "qrab-media-cd";
 const MEDIA_NODE: &str = "qrab-media";
+/// Where the manager's container mounts approved media. A boot disk under
+/// this path must be one of the configured policy's images; the policy's own
+/// directory comes from `QRAB_MEDIA_ROOT`.
+pub(super) const MEDIA_MOUNT: &str = "/var/lib/qrab-media";
 const DEFAULT_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -58,7 +62,7 @@ impl MediaPolicy {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| Error::Config("boot media filename is invalid".into()))?;
-        if path.parent() != Some(Path::new("/var/lib/qrab-media")) {
+        if path.parent() != Some(Path::new(MEDIA_MOUNT)) {
             return Err(Error::Config(
                 "boot media must be directly under its approved mount".into(),
             ));
@@ -268,7 +272,7 @@ mod tests {
             policy.image_path(&name).is_ok(),
             "the approved namesake exists"
         );
-        let actual = Path::new("/var/lib/qrab-media").join(name);
+        let actual = Path::new(MEDIA_MOUNT).join(name);
         assert!(
             policy.validate_boot_disk(&actual).is_err(),
             "another root's namesake must not validate the QEMU boot path"

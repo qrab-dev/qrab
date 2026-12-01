@@ -272,7 +272,7 @@ impl Config {
                         .into(),
                 ));
             }
-            if uefi.boot_disk.starts_with("/var/lib/qrab-media") {
+            if uefi.boot_disk.starts_with(super::media::MEDIA_MOUNT) {
                 super::MediaPolicy::from_env()?
                     .ok_or_else(|| {
                         Error::Config(
