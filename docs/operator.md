@@ -699,6 +699,12 @@ Nested virtualization works: nodes that are themselves KVM guests with nested
 virtualization enabled (`kvm_amd`/`kvm_intel` `nested=1`) run VM Pods as
 nested (L2) guests.
 
+Hyper-V guests work the same way once Hyper-V exposes virtualization
+extensions to them. For a Hyper-V VM, run
+`Set-VMProcessor -VMName <vm> -ExposeVirtualizationExtensions $true` while
+the VM is off. WSL2 on Windows 11 exposes them by default, so a kind cluster
+on WSL2 can run `kvm` VMs once its node is labelled `qrab.dev/kvm=true`.
+
 vCPUs grow in place: a `kvm` VM with `cpus: 1` and `maxCpus: 4` grew to 2
 and then 4 vCPUs in the same Pod with no restart. The CRD refuses `cpus`
 above `maxCpus`.
