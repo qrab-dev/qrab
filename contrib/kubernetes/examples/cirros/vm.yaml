@@ -1,0 +1,31 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: cirros-state
+  namespace: qrab
+spec:
+  accessModes: [ReadWriteOnce]
+  volumeMode: Filesystem
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: qrab.dev/v1alpha1
+kind: VirtualMachine
+metadata:
+  name: cirros
+  namespace: qrab
+spec:
+  stateVolumeClaim: cirros-state
+  memoryMiB: 512
+  cpus: 1
+  accelerator: tcg
+  running: true
+  disks:
+  - id: root
+    sizeBytes: 1073741824
+    baseImage: {name: cirros, generation: 1}
+    bootIndex: 0
+  nics:
+  - name: lan
+    securityGroups: [cirros-ssh]

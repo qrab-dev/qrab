@@ -1,0 +1,31 @@
+ARG DEBIAN_IMAGE=docker.io/library/debian@sha256:7378260c0a098d27ac206225db5e7d92b8c7c84ea7afccc86eeb513756bbd392
+FROM ${DEBIAN_IMAGE}
+RUN apt-get update --error-on=any \
+    && apt-get install -y --no-install-recommends linux-image-amd64 busybox-static kmod zstd xz-utils python3 systemd-ukify systemd-boot-efi dosfstools mtools fdisk \
+    && rm -rf /var/lib/apt/lists/*
+COPY contrib/images/make-initramfs.py contrib/images/make-uefi-boot.py /build/
+COPY contrib/tests/kind-guest/guest-init /guest/init
+RUN set -eu; \
+    mkdir -p /out /guest/bin /guest/dev /guest/etc /guest/proc /guest/run /guest/sys /guest/www /guest/modules; \
+    install -m 0755 /bin/busybox /guest/bin/busybox; \
+    ln -s busybox /guest/bin/sh; \
+    chmod 0755 /guest/init; \
+    kernel="$(find /boot -maxdepth 1 -name 'vmlinuz-*')"; \
+    version="${kernel#/boot/vmlinuz-}"; \
+    cp "$kernel" /out/vmlinuz; \
+    for module in virtio_pci virtio_net; do modprobe --set-version "$version" --show-depends "$module"; done >/build/module-deps; \
+    awk '/^insmod / && !seen[$2]++ {print $2}' /build/module-deps >/build/modules; \
+    while read -r source; do \
+      name="$(basename "$source")"; name="${name%%.ko*}.ko"; \
+      case "$source" in \
+        *.xz) xz -dc "$source" > "/guest/modules/$name" ;; \
+        *.zst) zstd -q -dc "$source" > "/guest/modules/$name" ;; \
+        *.gz) gzip -dc "$source" > "/guest/modules/$name" ;; \
+        *) cp "$source" "/guest/modules/$name" ;; \
+      esac; \
+      printf '/modules/%s\n' "$name"; \
+    done </build/modules >/guest/etc/modules
+ARG SMOKE_PEER_IP
+RUN printf '%s\n' "$SMOKE_PEER_IP" >/guest/etc/peer-ip \
+    && python3 /build/make-initramfs.py /guest /out/initramfs.gz \
+    && python3 /build/make-uefi-boot.py

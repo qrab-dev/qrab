@@ -1,0 +1,15 @@
+apiVersion: qrab.dev/v1alpha1
+kind: BaseImage
+metadata:
+  name: cirros-g1
+  namespace: qrab
+spec:
+  image: cirros
+  generation: 1
+  title: CirrOS 0.6.3
+  os: cirros
+  version: 0.6.3
+  source:
+    url: https://download.cirros-cloud.net/0.6.3/cirros-0.6.3-x86_64-disk.img
+    sha256: 7d6355852aeb6dbcd191bcda7cd74f1536cfe5cbf8a10495a7283a8396e4b75b
+    format: qcow2

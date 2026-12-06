@@ -11,6 +11,9 @@ No root command runs per image, and no root code parses a downloaded file.
 
 ## BaseImage
 
+The CirrOS example walks through image import, boot, and SSH login.
+[CirrOS guide](cirros.md)
+
 ```yaml
 apiVersion: qrab.dev/v1alpha1
 kind: BaseImage

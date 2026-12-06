@@ -1,0 +1,57 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cirros-ssh-client
+  namespace: qrab
+  labels:
+    app.kubernetes.io/name: cirros-ssh-client
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+  - name: relay
+    image: docker.io/library/busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+    command: [tail, -f, /dev/null]
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities: {drop: [ALL]}
+    resources:
+      requests: {cpu: 10m, memory: 8Mi}
+      limits: {cpu: 100m, memory: 32Mi}
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: cirros-ssh
+  namespace: qrab
+spec:
+  endpointSelector:
+    matchLabels:
+      sg.qrab.dev/cirros-ssh: ""
+  ingress:
+  - fromEndpoints:
+    - matchLabels:
+        app.kubernetes.io/name: cirros-ssh-client
+    toPorts:
+    - ports: [{port: "22", protocol: TCP}]
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: cirros-ssh-client
+  namespace: qrab
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: cirros-ssh-client
+  egress:
+  - toEndpoints:
+    - matchLabels:
+        sg.qrab.dev/cirros-ssh: ""
+    toPorts:
+    - ports: [{port: "22", protocol: TCP}]

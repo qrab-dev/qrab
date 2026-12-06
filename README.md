@@ -51,6 +51,9 @@ problems privately, as described in [SECURITY.md](SECURITY.md).
 
 ## Development
 
+Run the [kind smoke test](docs/testing.md#kind-smoke-test) to boot a VM and
+check networking with stock Calico or Cilium on a small Docker host.
+
 You need a Rust toolchain, Rust 1.95 or newer, with `rustfmt` and `clippy`.
 Then:
 

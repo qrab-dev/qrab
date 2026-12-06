@@ -1,0 +1,47 @@
+#!/bin/sh
+set -eu
+if [ "${1:-}" = lease ]; then
+    case "$2" in
+        bound|renew)
+            gateway=${router%% *}
+            ip addr replace "$ip/32" dev "$interface"
+            ip route replace "$gateway/32" dev "$interface" scope link
+            ip route replace default via "$gateway" dev "$interface" onlink
+            printf 'QRAB_SMOKE_DHCP %s\n' "$ip" >/dev/console
+            ;;
+    esac
+    exit 0
+fi
+
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+while read -r module; do insmod "$module"; done </etc/modules
+
+cat >/run/lease <<'LEASE'
+#!/bin/sh
+exec /init lease "$@"
+LEASE
+chmod 0755 /run/lease
+ip link set lo up
+nic=
+for path in /sys/class/net/*; do
+    [ "${path##*/}" = lo ] || nic="${path##*/}"
+done
+test -n "$nic"
+ip link set "$nic" up
+udhcpc -i "$nic" -s /run/lease -n -q -t 10 -T 2
+printf 'qrab-guest-ok\n' >/www/index.html
+httpd -f -p 8080 -h /www &
+peer="$(cat /etc/peer-ip)"
+(
+    while :; do
+        if response="$(wget -q -T 2 -O - "http://$peer:8080/")" && [ "$response" = qrab-peer-ok ]; then
+            echo QRAB_SMOKE_GUEST_EGRESS
+            exit 0
+        fi
+        sleep 2
+    done
+) &
+while :; do sleep 60; done
