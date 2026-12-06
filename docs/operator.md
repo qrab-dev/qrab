@@ -698,6 +698,12 @@ access to Node objects.
 Nested virtualization works: nodes that are themselves KVM guests with nested
 virtualization enabled (`kvm_amd`/`kvm_intel` `nested=1`) run VM Pods as
 nested (L2) guests.
+Hyper-V guests work the same way once Hyper-V exposes virtualization
+extensions to them, so `/dev/kvm` exists in the guest. For a Hyper-V VM, set
+`Set-VMProcessor -VMName <vm> -ExposeVirtualizationExtensions $true` while
+it is off. WSL2 on Windows 11 does this by default (`nestedVirtualization` in
+`.wslconfig`), and kind passes `/dev/kvm` into its node containers, so a kind
+cluster on WSL2 runs `kvm` VMs once its node is labelled.
 
 vCPUs grow in place: a `kvm` VM with `cpus: 1` and `maxCpus: 4` grew to 2
 and then 4 vCPUs in the same Pod with no restart. The CRD refuses `cpus`
