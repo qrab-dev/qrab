@@ -208,6 +208,87 @@ async fn job_report_is_bound_to_the_job_uid_and_successful_container() {
 }
 
 #[tokio::test]
+async fn deleting_job_is_not_a_new_failed_report() {
+    let fixture = Fixture::new().await;
+    {
+        let mut state = fixture.state.0.lock().unwrap();
+        state.job.as_mut().unwrap()["metadata"]["deletionTimestamp"] =
+            json!("2026-12-06T00:00:00Z");
+        state.pods.clear();
+    }
+    let observed = fixture
+        .cluster
+        .job(&fixture.image, "cirros-g2-inspect")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed.state, JobState::Deleting);
+    fixture
+        .cluster
+        .delete_job(&fixture.image, "cirros-g2-inspect", Some(&observed))
+        .await
+        .unwrap();
+    assert!(fixture.state.0.lock().unwrap().job_deletes.is_empty());
+}
+
+#[tokio::test]
+async fn sealed_status_cannot_regress_or_change_its_source() {
+    let fixture = Fixture::new().await;
+    let source = CloneSource {
+        kind: CloneSourceKind::VolumeSnapshot,
+        name: "image-cirros-g2".into(),
+        uid: "snapshot-1".into(),
+    };
+    let sealed = BaseImageStatus {
+        phase: ImagePhase::Sealed,
+        source: Some(source.clone()),
+        sha256: Some("a".repeat(64)),
+        ..Default::default()
+    };
+    fixture.state.0.lock().unwrap().image["status"] = json!(sealed);
+    let current = fixture.cluster.check_image(&fixture.image).await.unwrap();
+    assert_eq!(current.status.as_ref(), Some(&sealed));
+    let writing = BaseImageStatus {
+        phase: ImagePhase::Writing,
+        ..sealed.clone()
+    };
+    assert!(
+        fixture
+            .cluster
+            .patch_status(&fixture.image, &writing)
+            .await
+            .is_err()
+    );
+    let replacement = BaseImageStatus {
+        source: Some(CloneSource {
+            uid: "snapshot-2".into(),
+            ..source
+        }),
+        ..sealed.clone()
+    };
+    assert!(
+        fixture
+            .cluster
+            .patch_status(&fixture.image, &replacement)
+            .await
+            .is_err()
+    );
+    assert!(fixture.state.0.lock().unwrap().image_patches.is_empty());
+    fixture.state.0.lock().unwrap().image["status"] = json!(BaseImageStatus {
+        phase: ImagePhase::Failed,
+        ..Default::default()
+    });
+    assert!(
+        fixture
+            .cluster
+            .patch_status(&fixture.image, &writing)
+            .await
+            .is_err()
+    );
+    assert!(fixture.state.0.lock().unwrap().image_patches.is_empty());
+}
+
+#[tokio::test]
 async fn create_conflict_requires_the_current_baseimage_owner() {
     let fixture = Fixture::new().await;
     let desired = owned_job(&fixture.image);

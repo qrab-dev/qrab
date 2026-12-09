@@ -20,9 +20,15 @@
 # network access.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+command -v objcopy >/dev/null || { echo 'binutils objcopy is required to extract the demo kernel' >&2; exit 2; }
 image=${1:?usage: real-guest.sh MANAGER_IMAGE [TEST...]}
 shift
 [[ $image =~ @sha256:[0-9a-f]{64}$ ]] || { echo 'MANAGER_IMAGE must be digest-pinned' >&2; exit 2; }
+# kind's registry is HTTP on loopback. Pull only its requested digest with
+# that explicit local exception; all other registries keep Podman's TLS policy.
+if [[ $image =~ ^(127\.0\.0\.1|localhost)(:[0-9]+)?/ ]] && ! podman image exists "$image"; then
+  podman pull --tls-verify=false "$image" >/dev/null
+fi
 tests=("$@")
 default=(pod_runtime pod_uefi pod_guest_agent)
 (( ${#tests[@]} )) || tests=("${default[@]}")
@@ -30,18 +36,18 @@ qemu=${QEMU:-/usr/bin/qemu-system-x86_64}
 qemu_data=${QEMU_DATA:-/usr/share/qemu}
 rust=$(sed -n 's/^ARG RUST_IMAGE=//p' contrib/images/Containerfile.manager)
 [[ -n $rust ]] || { echo 'Containerfile.manager names no RUST_IMAGE' >&2; exit 2; }
-out=target/real-guest
+out="$(realpath -m "${CARGO_TARGET_DIR:-target}")/real-guest"
 mkdir -p "$out/guest"
 
 # The demo guest: the image's ESP, initramfs and UKI, plus the kernel the
 # direct-boot tests need, taken from the UKI's .linux section.
-podman run --rm --user 0 -v "$PWD/$out/guest":/out --entrypoint sh "$image" \
+podman run --rm --user 0 -v "$out/guest":/out --entrypoint sh "$image" \
   -c 'cp -rL /opt/qrab/demo/. /out/'
 objcopy -O binary --only-section=.linux "$out/guest/BOOTX64.EFI" "$out/guest/vmlinuz"
 
 args=()
 for test in "${tests[@]}"; do args+=(--test "$test"); done
-built=$(podman run --rm -v "$PWD":/src:ro -v "$PWD/$out":/target \
+built=$(podman run --rm -v "$PWD":/src:ro -v "$out":/target \
   -v "$HOME/.cargo/registry":/usr/local/cargo/registry:ro \
   -e CARGO_TARGET_DIR=/target -e CARGO_NET_OFFLINE=true -w /src "$rust" \
   cargo test --release --locked -p qrab-manager "${args[@]}" --no-run 2>&1) || {
@@ -53,7 +59,7 @@ failed=0
 for test in "${tests[@]}"; do
   binary=$(printf '%s\n' "$built" | sed -n "s|.*(/target/\(release/deps/${test}-[0-9a-f]*\)).*|\1|p" | tail -1)
   [[ -n $binary ]] || { echo "no test binary for $test" >&2; exit 1; }
-  run=(podman run --rm -v "$PWD/$out":/target:ro
+  run=(podman run --rm -v "$out":/target:ro
     -e "QRAB_TEST_QEMU=$qemu"
     -e "QRAB_TEST_QEMU_DATA=$qemu_data"
     -e QRAB_TEST_FIRMWARE=/usr/share/OVMF

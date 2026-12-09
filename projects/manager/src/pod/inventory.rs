@@ -56,6 +56,15 @@ pub(super) fn query_block(qmp: &Qmp) -> QueryBlock {
     query
 }
 
+/// QAPI keeps the pre-10.1 `node-name` slot under its legacy Rust field.
+/// Both fields describe the same active guest-facing block node.
+#[allow(deprecated)] // This is the only slot generated for QEMU 10.0.
+pub(super) fn node_name(info: &qapi::BlockDeviceInfo) -> Option<&str> {
+    info.node_name
+        .as_deref()
+        .or(info.node_name_legacy.as_deref())
+}
+
 impl HardwareInventory {
     /// The Control caller bounds execution and coalesces readers. These commands
     /// expose guest-facing devices only; node backing graphs are never returned.
@@ -120,7 +129,7 @@ impl HardwareInventory {
         let mut used = BTreeSet::new();
         let mut drives = Vec::new();
         for (index, block) in blocks.into_iter().enumerate() {
-            let node = block.inserted.as_ref().and_then(|i| i.node_name.as_deref());
+            let node = block.inserted.as_ref().and_then(node_name);
             // Flash is firmware inventory, not an attached storage drive.
             if node.is_some_and(|n| n.starts_with("pflash-")) {
                 continue;

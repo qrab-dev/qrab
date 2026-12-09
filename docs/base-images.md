@@ -123,6 +123,12 @@ Per BaseImage it:
    `status.source`, its restore size (else the bound capacity) as
    `capacityBytes`, and the write Job's SHA-256 as `sha256`.
 
+The importer saves `Sealed` and the exact source UID before deleting its
+Jobs. If a verified write Job is already gone, a Ready owned snapshot and
+the saved write digest can finish sealing. Deleting Jobs do not count as
+failed attempts; later cleanup retries neither rewrite the claim nor
+replace a sealed source UID.
+
 A same-name PVC or VolumeSnapshot that is not this BaseImage's (another
 owner, owner UID, labels or volume mode) is never adopted: the import waits,
 with a message, until an administrator removes it. A failed or unreported

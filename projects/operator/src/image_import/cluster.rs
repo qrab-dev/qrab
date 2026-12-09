@@ -187,8 +187,8 @@ fn termination_message(pods: &[Pod], job: &Job, succeeded: bool) -> String {
 
 #[async_trait::async_trait]
 impl ImportCluster for KubeImportCluster {
-    async fn check_image(&self, image: &BaseImage) -> Result<()> {
-        self.current(image).await.map(drop)
+    async fn check_image(&self, image: &BaseImage) -> Result<BaseImage> {
+        self.current(image).await
     }
 
     async fn job(&self, image: &BaseImage, name: &str) -> Result<Option<ObservedJob>> {
@@ -207,7 +207,9 @@ impl ImportCluster for KubeImportCluster {
                 })
         };
         let (succeeded, failed) = (done("Complete"), done("Failed"));
-        let state = if succeeded || failed {
+        let state = if job.metadata.deletion_timestamp.is_some() {
+            JobState::Deleting
+        } else if succeeded || failed {
             let pods = self
                 .pods
                 .list(
@@ -259,6 +261,9 @@ impl ImportCluster for KubeImportCluster {
         let Some(job) = self.owned_job(image, name).await? else {
             return Ok(());
         };
+        if job.metadata.deletion_timestamp.is_some() {
+            return Ok(());
+        }
         let preconditions = identity(&job.metadata)?;
         if let Some(observed) = observed {
             ensure!(
@@ -284,6 +289,27 @@ impl ImportCluster for KubeImportCluster {
 
     async fn patch_status(&self, image: &BaseImage, status: &BaseImageStatus) -> Result<()> {
         let current = self.current(image).await?;
+        if let Some(previous) = current.status.as_ref() {
+            match previous.phase {
+                ImagePhase::Sealed => ensure!(
+                    matches!(status.phase, ImagePhase::Sealed | ImagePhase::Retired)
+                        && status.source == previous.source
+                        && status.sha256 == previous.sha256,
+                    "a sealed BaseImage cannot regress or change its source"
+                ),
+                ImagePhase::Retired => ensure!(
+                    status.phase == ImagePhase::Retired
+                        && status.source == previous.source
+                        && status.sha256 == previous.sha256,
+                    "a retired BaseImage cannot regress or change its source"
+                ),
+                ImagePhase::Failed => ensure!(
+                    status.phase == ImagePhase::Failed,
+                    "a failed BaseImage cannot resume the import"
+                ),
+                _ => {}
+            }
+        }
         self.images.patch_status(&image.name_any(), &PatchParams::default(), &Patch::Merge(json!({
             "metadata":{"uid":current.metadata.uid,"resourceVersion":current.metadata.resource_version},
             "status":status

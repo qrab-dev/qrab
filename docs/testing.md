@@ -20,7 +20,8 @@ is not a required check, so a new advisory does not block unrelated pull
 requests.
 
 The script also checks formatting and runs strict Clippy on the
-hand-written crates.
+hand-written crates. CI's Clippy job checks each package in isolation,
+so unrelated workspace members cannot supply a missing Cargo feature.
 It also verifies that the committed CRDs and the dashboard update policy
 match `qrab-operator`'s output. CSI disk coverage is hermetic:
 unit tests converge `spec.disks` into block claims without a cluster.
@@ -42,6 +43,10 @@ demo guest (TCG, no `/dev/kvm` needed):
 bash contrib/tests/real-guest.sh registry.example.org/qrab/manager@sha256:<digest> [TEST...]
 ```
 
+For kind's HTTP loopback registry, the helper pulls a missing digest with
+TLS verification disabled only for `127.0.0.1` or `localhost` image names.
+Other registries retain Podman's normal TLS checks.
+
 It builds the tests with the image's pinned Rust toolchain, takes the direct-boot
 kernel from the demo UKI and installs `e2fsprogs` for `pod_guest_agent` in a
 throwaway container, which needs the image's Debian archive.
@@ -57,6 +62,51 @@ write the edited copy:
 QRAB_TEST_OVMF_VARS=/path/to/OVMF_VARS.fd QRAB_TEST_OVMF_CANDIDATE=/tmp/candidate.fd \
     cargo test --locked -p qrab-manager --lib real_firmware_vars -- --ignored --nocapture
 ```
+
+## Release security smoke
+
+On a test cluster with a running demo VM, one command runs the guest and Pod
+policy smoke plus the shipped disk, image and node admission checks. Cilium
+NIC checks run when its API exists. The output reports each passed lane and
+every skipped case. Admission fixtures create temporary resources and use
+server-side dry runs for policy decisions. The digest-pinned manager image and
+its full source revision are required, so the real guest tests always run.
+They need Podman, `objcopy` from binutils, and a cached Cargo registry. Set
+`CARGO_TARGET_DIR` to a suitable disk before building them.
+
+```sh
+CARGO_TARGET_DIR=/path/to/build-output \
+  contrib/tests/release-security-smoke.sh \
+    --context kind-qrab-test --vm smoke --client-node worker --peer-node control \
+    --revision <40-digit-source-commit> \
+    --manager-image registry.example.org/qrab/manager@sha256:<digest>
+```
+
+A one-node cluster skips the node-agent status policy, and a cluster without
+Cilium skips the NIC address policy. The image-source check needs the BaseImage
+CRD and reports when the VolumeSnapshot API is absent. The command exits
+nonzero on any executed failure. It keeps the selected context fixed for
+every child script.
+
+## Image advisory evidence
+
+Before promoting built operator and manager images, scan their exact OCI
+manifest digests with Syft and Grype. The command records the scanner
+versions, vulnerability database, SBOMs, full match lists, references and
+SHA-256 hashes in a new private output directory. It exits nonzero when a
+Debian package in either image has an available fix. Review the retained
+matches for the embedded guest kernel separately against the Debian tracker.
+
+```sh
+GRYPE_DB_CACHE_DIR=/path/to/scanner-cache \
+  contrib/images/check-advisories.sh \
+    --manager registry.example.org/qrab/manager@sha256:<digest> \
+    --operator registry.example.org/qrab/operator@sha256:<digest> \
+    --out /path/to/new-report-directory
+```
+
+The source references may use a `docker:` prefix to inspect digest-pinned
+images from a local Docker daemon. [Syft and Grype installation](https://oss.anchore.com/docs/installation/)
 
 ## QAPI crates
 

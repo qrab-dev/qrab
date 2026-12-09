@@ -89,6 +89,7 @@ mod tests {
             exit_code: None,
             detail: None,
             resize: None,
+            disk_capacity_bytes: Default::default(),
             relaunch: false,
         };
         (dir, config, status)

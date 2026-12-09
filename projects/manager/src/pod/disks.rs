@@ -7,7 +7,7 @@
 //! Nothing is ever shrunk.
 use super::{Config, hotplug::retry_delay_ms};
 use crate::Result;
-use qapi::commands::{BlockResize, QueryNamedBlockNodes};
+use qapi::commands::{BlockResize, QueryBlock};
 use qapi_protocol::Qmp;
 use std::collections::BTreeMap;
 
@@ -105,6 +105,36 @@ pub(super) async fn reconcile(config: &Config, qmp: &Qmp, growth: &mut DiskGrowt
     reconcile_at(config, qmp, growth, now).await
 }
 
+/// Capacities currently exposed by active QEMU drives, keyed by disk ID.
+/// A missing drive is omitted until QMP reports it.
+pub(super) async fn exposed(config: &Config, qmp: &Qmp) -> Result<BTreeMap<String, u64>> {
+    let drives = qmp.execute(&QueryBlock::default()).await?;
+    let mut sizes = BTreeMap::new();
+    let names = config
+        .block_disks
+        .iter()
+        .map(|disk| (disk.id.as_str(), super::block::node(&disk.id)))
+        .chain(
+            config
+                .iscsi_disks
+                .iter()
+                .map(|disk| (disk.id.as_str(), node(&disk.id))),
+        );
+    for (id, name) in names {
+        if let Some(size) = drives
+            .iter()
+            .filter_map(|drive| drive.inserted.as_ref())
+            .find(|drive| super::inventory::node_name(drive) == Some(name.as_str()))
+            .and_then(|drive| drive.image.as_ref())
+            .map(|image| image.virtual_size)
+            .filter(|size| *size >= 0)
+        {
+            sizes.insert(id.to_owned(), size as u64);
+        }
+    }
+    Ok(sizes)
+}
+
 async fn grow(
     config: &Config,
     qmp: &Qmp,
@@ -113,25 +143,27 @@ async fn grow(
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
-    let mut query = QueryNamedBlockNodes::default();
-    query.flat = Some(true);
-    let nodes = qmp.execute(&query).await?;
+    // query-block reports the size exposed to the guest. A backing node can
+    // already report the expanded device while virtio-blk still exposes the
+    // old size until block_resize updates the active drive.
+    let reported = exposed(config, qmp).await?;
     let mut grown = Vec::new();
     for (id, size) in wanted {
         let name = node_of(config, id);
-        let Some(current) = nodes
-            .iter()
-            .find(|n| n.node_name.as_deref() == Some(name.as_str()))
-            .and_then(|n| n.image.as_ref())
-            .map(|i| i.virtual_size)
-        else {
-            continue;
-        };
+        let current = reported.get(id).copied().ok_or_else(|| {
+            crate::Error::Config(format!("active QEMU drive {name} has no reported capacity"))
+        })?;
         let size = i64::try_from(*size).unwrap_or(i64::MAX);
-        if size > current {
+        if size as u64 > current {
             let mut resize = BlockResize::new(size);
-            resize.node_name = Some(name);
+            resize.node_name = Some(name.clone());
             qmp.execute(&resize).await?;
+            let confirmed = exposed(config, qmp).await?.get(id).copied();
+            if confirmed != Some(size as u64) {
+                return Err(crate::Error::Config(format!(
+                    "active QEMU drive did not confirm {name} at {size} bytes"
+                )));
+            }
             grown.push((id.clone(), size as u64));
         }
     }
@@ -208,36 +240,25 @@ mod tests {
         let failing = fail.clone();
         let server = tokio::spawn(async move {
             let mut session = QmpSession::accept(&listener).await.unwrap();
-            session.send_greeting(11, 1, 3).await.unwrap();
+            // QEMU 10.0 decodes `node-name` into node_name_legacy.
+            session.send_greeting(10, 0, 13).await.unwrap();
             session.negotiate().await.unwrap();
             let mut size: i64 = 67108864;
             while let Ok((name, arguments)) = session.recv_command().await {
                 match name.as_str() {
-                    "query-named-block-nodes" => {
-                        let mut nodes = serde_json::json!([
-                            {"node-name":"iscsi-root-lun","drv":"iscsi","encrypted":false,"file":"iscsi","ro":false,
-                             "image":{"filename":"iscsi","format":"iscsi","virtual-size":size}},
-                            {"node-name":"iscsi-root","drv":"raw","encrypted":false,"file":"iscsi","ro":false,
-                             "image":{"filename":"iscsi","format":"raw","virtual-size":size}},
-                            // QEMU 8.0+ reports format-specific "file" for every file-posix node.
-                            {"node-name":"pflash-code-file","drv":"file","encrypted":false,"file":"/usr/share/qrab/OVMF_CODE.fd","ro":true,
-                             "image":{"filename":"/usr/share/qrab/OVMF_CODE.fd","format":"file","virtual-size":4194304,
-                                      "format-specific":{"type":"file","data":{}}}}
-                        ]);
-                        for node in nodes.as_array_mut().unwrap() {
-                            node.as_object_mut().unwrap().extend(
-                                serde_json::json!({
-                                    "active":true,"backing_file_depth":0,"children":[],
-                                    "detect_zeroes":"off","bps":0,"bps_rd":0,"bps_wr":0,
-                                    "iops":0,"iops_rd":0,"iops_wr":0,"write_threshold":0,
-                                    "cache":{"direct":false,"no-flush":false,"writeback":true}
-                                })
-                                .as_object()
-                                .unwrap()
-                                .clone(),
-                            );
-                        }
-                        session.send_return(nodes).await.unwrap();
+                    "query-block" => {
+                        session.send_return(serde_json::json!([{
+                            "device":"disk-root","type":"unknown","removable":false,"locked":false,
+                            "inserted":{
+                                "node-name":"iscsi-root","drv":"raw","encrypted":false,
+                                "file":"iscsi","ro":false,
+                                "image":{"filename":"iscsi","format":"raw","virtual-size":size},
+                                "active":true,"backing_file_depth":0,
+                                "detect_zeroes":"off","bps":0,"bps_rd":0,"bps_wr":0,
+                                "iops":0,"iops_rd":0,"iops_wr":0,"write_threshold":0,
+                                "cache":{"direct":false,"no-flush":false,"writeback":true}
+                            }
+                        }])).await.unwrap();
                     }
                     "block_resize" => {
                         seen.lock().unwrap().push(arguments.clone());
@@ -284,5 +305,81 @@ mod tests {
         assert_eq!(resizes.lock().unwrap().len(), 2);
         qmp.shutdown().await;
         server.await.unwrap();
+    }
+    #[tokio::test]
+    #[ignore = "requires QRAB_TEST_QEMU for a real QMP block resize"]
+    async fn real_qemu_confirms_guest_facing_raw_disk_growth() {
+        use std::{fs::OpenOptions, process::Stdio};
+
+        let qemu = std::env::var("QRAB_TEST_QEMU").expect("QRAB_TEST_QEMU");
+        let dir = tempfile::tempdir().unwrap();
+        let disk = dir.path().join("disk.raw");
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&disk)
+            .unwrap()
+            .set_len(32 << 20)
+            .unwrap();
+        let socket = dir.path().join("qmp.sock");
+        let mut child = tokio::process::Command::new(qemu)
+            .args(["-machine", "q35,accel=tcg", "-nodefaults", "-display", "none", "-S", "-m", "128"])
+            .arg("-qmp")
+            .arg(format!("unix:{},server=on,wait=off", socket.display()))
+            .arg("-blockdev")
+            .arg(serde_json::json!({"driver":"file","filename":disk,"node-name":"iscsi-root-dev","read-only":false}).to_string())
+            .arg("-blockdev")
+            .arg(r#"{"driver":"raw","file":"iscsi-root-dev","node-name":"iscsi-root","read-only":false}"#)
+            .args(["-device", "virtio-blk-pci,drive=iscsi-root,id=disk-root,serial=root"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(socket.exists(), "QEMU did not open its QMP socket");
+        let (qmp, _events) = Qmp::new(&socket).await.unwrap();
+        let current = qmp.execute(&QueryBlock::default()).await.unwrap();
+        assert_eq!(
+            current[0]
+                .inserted
+                .as_ref()
+                .unwrap()
+                .image
+                .as_ref()
+                .unwrap()
+                .virtual_size,
+            32 << 20
+        );
+
+        OpenOptions::new()
+            .write(true)
+            .open(&disk)
+            .unwrap()
+            .set_len(64 << 20)
+            .unwrap();
+        let wanted = BTreeMap::from([("root".into(), 64 << 20)]);
+        let grown = grow(&config(dir.path()), &qmp, &wanted).await.unwrap();
+        assert_eq!(grown, vec![("root".into(), 64 << 20)]);
+        let reported = qmp.execute(&QueryBlock::default()).await.unwrap();
+        assert_eq!(
+            reported[0]
+                .inserted
+                .as_ref()
+                .unwrap()
+                .image
+                .as_ref()
+                .unwrap()
+                .virtual_size,
+            64 << 20
+        );
+        qmp.shutdown().await;
+        child.kill().await.unwrap();
+        child.wait().await.unwrap();
     }
 }

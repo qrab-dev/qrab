@@ -428,6 +428,10 @@ only pins the VM's node.
   allocated-resource statuses). Then the bound capacity goes into the Pod's
   `qrab.dev/disk-capacity` annotation, and the manager grows the running
   guest's disk with `block_resize`, as for iSCSI disks. No restart.
+  `status.disks[].capacityBytes` reports the backend's bound capacity. The
+  manager's `status.json` separately reports `disk_capacity_bytes` for active
+  QEMU drives by disk ID. Compare them while an online resize converges;
+  an absent manager entry means QMP has not reported that drive yet.
 - **Base images.** `baseImage: {name, generation}` clones the disk through the
   claim's `dataSource` from the VolumeSnapshot or block PVC
   `image-<name>-g<generation>` in the VM's namespace. The BaseImage

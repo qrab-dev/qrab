@@ -1,6 +1,9 @@
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeMap,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -35,6 +38,10 @@ pub struct Status {
     /// In-place vCPU/memory growth progress when hot-plug headroom is configured.
     #[serde(default)]
     pub resize: Option<Resize>,
+    /// Active QEMU drive capacities by disk ID. Compare with the operator's
+    /// PVC capacity while a backend or QEMU resize is still converging.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub disk_capacity_bytes: BTreeMap<String, u64>,
     /// True while `Starting` or `Stopping` QEMU for a power transition inside
     /// this manager (power on, off or cycle), which keeps serving throughout.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

@@ -7,6 +7,8 @@ pub(crate) mod kube;
 #[derive(Default)]
 pub(crate) struct FakeCluster {
     pub(crate) jobs: Mutex<Vec<(String, JobState)>>,
+    pub(crate) deleted_jobs: Mutex<Vec<(String, Option<BaseImageStatus>)>>,
+    pub(crate) fail_write_cleanup_once: Mutex<bool>,
     pub(crate) created: Mutex<Vec<serde_json::Value>>,
     pub(crate) status: Mutex<Option<BaseImageStatus>>,
     pub(crate) finalizers: Mutex<Option<Vec<String>>>,
@@ -17,8 +19,12 @@ pub(crate) struct FakeCluster {
 
 #[async_trait::async_trait]
 impl ImportCluster for FakeCluster {
-    async fn check_image(&self, _: &BaseImage) -> Result<()> {
-        Ok(())
+    async fn check_image(&self, image: &BaseImage) -> Result<BaseImage> {
+        let mut current = image.clone();
+        if let Some(status) = self.status.lock().unwrap().clone() {
+            current.status = Some(status);
+        }
+        Ok(current)
     }
     async fn job(&self, _: &BaseImage, name: &str) -> Result<Option<ObservedJob>> {
         Ok(self
@@ -46,6 +52,17 @@ impl ImportCluster for FakeCluster {
         Ok(())
     }
     async fn delete_job(&self, _: &BaseImage, name: &str, _: Option<&ObservedJob>) -> Result<()> {
+        self.deleted_jobs
+            .lock()
+            .unwrap()
+            .push((name.into(), self.status.lock().unwrap().clone()));
+        if name.ends_with("-write") {
+            let mut fail = self.fail_write_cleanup_once.lock().unwrap();
+            if *fail {
+                *fail = false;
+                anyhow::bail!("simulated write Job cleanup failure");
+            }
+        }
         self.jobs.lock().unwrap().retain(|(n, _)| n != name);
         Ok(())
     }
@@ -389,4 +406,143 @@ async fn csi_imports_never_adopt_foreign_sources_or_reports_for_another_claim() 
     h.step().await;
     assert_eq!(h.phase(), ImagePhase::Writing);
     assert_eq!(h.cluster.sources.lock().unwrap().len(), 1, "one claim");
+}
+
+#[tokio::test]
+async fn a_sealed_snapshot_survives_job_cleanup_and_a_stale_reconcile() {
+    let mut h = H::csi(Some("csi-snap"));
+    h.csi_written().await;
+    h.bound(128 << 20);
+    h.step().await;
+    let stale = h.image.clone();
+    if let Some(Owned::Ours(snapshot)) = h.cluster.snapshot.lock().unwrap().as_mut() {
+        snapshot.ready = true;
+        snapshot.restore_bytes = Some(128 << 20);
+    }
+    h.step().await;
+    let sealed = h.image.status.clone().unwrap();
+    assert_eq!(sealed.phase, ImagePhase::Sealed);
+    assert_eq!(sealed.source.as_ref().unwrap().uid, "snapshot-1");
+    assert!(
+        h.cluster
+            .deleted_jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(name, status)| {
+                name == "cirros-g2-write"
+                    && status
+                        .as_ref()
+                        .is_some_and(|status| status.phase == ImagePhase::Sealed)
+            })
+    );
+    let created = h.cluster.created.lock().unwrap().len();
+    h.importer.reconcile(&stale).await.unwrap();
+    assert_eq!(h.cluster.created.lock().unwrap().len(), created);
+    assert_eq!(h.cluster.status.lock().unwrap().as_ref(), Some(&sealed));
+}
+
+#[tokio::test]
+async fn a_ready_snapshot_recovers_after_its_verified_write_job_disappears() {
+    let mut h = H::csi(Some("csi-snap"));
+    h.csi_written().await;
+    h.bound(128 << 20);
+    h.step().await;
+    assert_eq!(h.phase(), ImagePhase::Sealing);
+    h.cluster
+        .jobs
+        .lock()
+        .unwrap()
+        .retain(|(name, _)| name != "cirros-g2-write");
+    if let Some(Owned::Ours(snapshot)) = h.cluster.snapshot.lock().unwrap().as_mut() {
+        snapshot.ready = true;
+        snapshot.restore_bytes = Some(128 << 20);
+    }
+    assert_eq!(h.step().await, IDLE);
+    let status = h.image.status.as_ref().unwrap();
+    assert_eq!(status.phase, ImagePhase::Sealed);
+    assert_eq!(status.source.as_ref().unwrap().uid, "snapshot-1");
+    assert_eq!(status.attempts, 0);
+    assert_eq!(
+        h.cluster.created.lock().unwrap().len(),
+        2,
+        "no second write"
+    );
+}
+
+#[tokio::test]
+async fn cleanup_failure_keeps_the_sealed_snapshot_and_retries_deletion() {
+    let mut h = H::csi(Some("csi-snap"));
+    h.csi_written().await;
+    h.bound(128 << 20);
+    h.step().await;
+    if let Some(Owned::Ours(snapshot)) = h.cluster.snapshot.lock().unwrap().as_mut() {
+        snapshot.ready = true;
+    }
+    *h.cluster.fail_write_cleanup_once.lock().unwrap() = true;
+    let stale = h.image.clone();
+    let error = h.importer.reconcile(&stale).await.unwrap_err();
+    assert!(error.to_string().contains("cleanup failure"), "{error}");
+    let sealed = h.cluster.status.lock().unwrap().clone().unwrap();
+    assert_eq!(sealed.phase, ImagePhase::Sealed);
+    assert_eq!(sealed.source.as_ref().unwrap().uid, "snapshot-1");
+    assert_eq!(h.cluster.created.lock().unwrap().len(), 2);
+    assert_eq!(h.importer.reconcile(&stale).await.unwrap(), IDLE);
+    assert!(h.cluster.jobs.lock().unwrap().is_empty());
+    assert_eq!(h.cluster.status.lock().unwrap().as_ref(), Some(&sealed));
+}
+
+#[tokio::test]
+async fn a_snapshot_without_a_verified_write_digest_stays_unsealed() {
+    let mut h = H::csi(Some("csi-snap"));
+    h.csi_written().await;
+    h.bound(128 << 20);
+    h.step().await;
+    h.cluster.status.lock().unwrap().as_mut().unwrap().sha256 = Some("invalid".into());
+    h.cluster
+        .jobs
+        .lock()
+        .unwrap()
+        .retain(|(name, _)| name != "cirros-g2-write");
+    if let Some(Owned::Ours(snapshot)) = h.cluster.snapshot.lock().unwrap().as_mut() {
+        snapshot.ready = true;
+    }
+    assert_eq!(h.step().await, BLOCKED);
+    let status = h.image.status.as_ref().unwrap();
+    assert_eq!(status.phase, ImagePhase::Sealing);
+    assert!(status.source.is_none());
+    assert_eq!(
+        h.cluster.created.lock().unwrap().len(),
+        2,
+        "no second write"
+    );
+}
+
+#[tokio::test]
+async fn a_non_hex_write_report_never_creates_a_snapshot() {
+    let mut h = H::csi(Some("csi-snap"));
+    h.csi_written().await;
+    h.finish(
+        "cirros-g2-write",
+        JobState::Succeeded(format!(
+            r#"{{"sizeBytes":117440512,"sha256":"{}"}}"#,
+            "Z".repeat(64)
+        )),
+    );
+    h.step().await;
+    let status = h.image.status.as_ref().unwrap();
+    assert_eq!((status.phase, status.attempts), (ImagePhase::Pending, 1));
+    assert!(status.source.is_none());
+    assert_eq!(h.cluster.sources.lock().unwrap().len(), 1, "only the claim");
+}
+
+#[tokio::test]
+async fn a_deleting_write_job_cannot_fail_a_verified_import() {
+    let mut h = H::csi(Some("csi-snap"));
+    h.csi_written().await;
+    h.finish("cirros-g2-write", JobState::Deleting);
+    assert_eq!(h.step().await, BUSY);
+    assert_eq!(h.phase(), ImagePhase::Writing);
+    assert_eq!(h.image.status.as_ref().unwrap().attempts, 0);
+    assert_eq!(h.cluster.sources.lock().unwrap().len(), 1);
 }

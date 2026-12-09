@@ -161,6 +161,7 @@ pub async fn run_controlled(
         exit_code: None,
         detail: None,
         resize: super::Resize::new(&config),
+        disk_capacity_bytes: Default::default(),
         relaunch: false,
     };
     let mut shutdown = Box::pin(shutdown);
@@ -256,6 +257,7 @@ async fn power_on(
         swtpm_pid: None,
         swtpm_start_ticks: None,
         run_state: None,
+        disk_capacity_bytes: Default::default(),
         exit_code: None,
         detail: None,
         relaunch: relaunch.is_some(),
@@ -643,6 +645,9 @@ async fn run_qemu(
                     #[cfg(feature = "node-agent")]
                     super::nics::reconcile(config,&qmp,&mut nics).await;
                     super::disks::reconcile(config,&qmp,&mut disk_growth).await;
+                    if let Ok(sizes) = super::disks::exposed(config, &qmp).await {
+                        state.disk_capacity_bytes = sizes;
+                    }
                     control.set_qmp_dropped(qmp.dropped_events());
                     publish(config,state)?;
                 }

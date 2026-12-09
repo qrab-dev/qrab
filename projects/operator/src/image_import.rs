@@ -37,6 +37,8 @@ pub(crate) const BLOCKED: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobState {
     Running,
+    /// Foreground deletion is still draining the report Pod.
+    Deleting,
     /// The container's termination message.
     Succeeded(String),
     Failed(String),
@@ -88,8 +90,8 @@ pub use cluster::KubeImportCluster;
 
 #[async_trait::async_trait]
 pub trait ImportCluster: Send + Sync {
-    /// Refuse a stale parent before storage effects, as well as API writes.
-    async fn check_image(&self, image: &BaseImage) -> Result<()>;
+    /// Refuse a stale parent and reconcile from the current API status.
+    async fn check_image(&self, image: &BaseImage) -> Result<BaseImage>;
     async fn job(&self, image: &BaseImage, name: &str) -> Result<Option<ObservedJob>>;
     async fn create_job(&self, image: &BaseImage, job: &serde_json::Value) -> Result<()>;
     /// Deletes a Job and its Pods; absent is fine.
@@ -435,9 +437,11 @@ impl Importer {
         status.message = message;
         if fatal || status.attempts >= MAX_ATTEMPTS {
             status.phase = ImagePhase::Failed;
-            self.abort(image).await?;
-            self.clean(image).await?;
             self.save(image, status).await?;
+            if !self.abort(image).await? {
+                return Ok(BUSY);
+            }
+            self.clean(image).await?;
             return Ok(IDLE);
         }
         status.phase = ImagePhase::Pending;
@@ -447,7 +451,8 @@ impl Importer {
 
     /// One reconcile; returns when to look again.
     pub async fn reconcile(&self, image: &BaseImage) -> Result<Duration> {
-        self.cluster.check_image(image).await?;
+        let current = self.cluster.check_image(image).await?;
+        let image = &current;
         let name = image.name_any();
         let finalizers = image.finalizers().to_vec();
         if image.meta().deletion_timestamp.is_some() {
@@ -506,11 +511,8 @@ impl Importer {
                 self.save(image, status).await?;
                 Ok(Err(BUSY))
             }
-            Some(JobState::Running) => Ok(Err(BUSY)),
+            Some(JobState::Running | JobState::Deleting) => Ok(Err(BUSY)),
             Some(JobState::Failed(message)) => {
-                self.cluster
-                    .delete_job(image, &inspect_job_name(&name), inspect.as_ref())
-                    .await?;
                 let failure = serde_json::from_str::<Failure>(message).ok();
                 let fatal = failure
                     .as_ref()
@@ -518,25 +520,34 @@ impl Importer {
                 let text = failure
                     .map(|f| f.message)
                     .unwrap_or_else(|| "the inspect Job failed".into());
-                self.attempt_failed(image, status, format!("Inspect: {text}"), fatal)
-                    .await
-                    .map(Err)
-            }
-            Some(JobState::Succeeded(message)) => {
+                let next = self
+                    .attempt_failed(image, status, format!("Inspect: {text}"), fatal)
+                    .await?;
                 self.cluster
                     .delete_job(image, &inspect_job_name(&name), inspect.as_ref())
                     .await?;
+                Ok(Err(next))
+            }
+            Some(JobState::Succeeded(message)) => {
                 match serde_json::from_str::<Inspected>(message) {
                     Ok(inspected) if inspected.virtual_size <= image_job::MAX_IMAGE_BYTES => {
                         status.size_bytes = Some(inspected.virtual_size);
                         status.capacity_bytes = Some(stage_capacity(inspected.virtual_size));
                         self.save(image, status).await?;
+                        self.cluster
+                            .delete_job(image, &inspect_job_name(&name), inspect.as_ref())
+                            .await?;
                         Ok(Ok(inspected.virtual_size))
                     }
-                    _ => self
-                        .attempt_failed(image, status, "Inspect: no valid report".into(), false)
-                        .await
-                        .map(Err),
+                    _ => {
+                        let next = self
+                            .attempt_failed(image, status, "Inspect: no valid report".into(), false)
+                            .await?;
+                        self.cluster
+                            .delete_job(image, &inspect_job_name(&name), inspect.as_ref())
+                            .await?;
+                        Ok(Err(next))
+                    }
                 }
             }
         }
@@ -555,6 +566,30 @@ impl Importer {
         Ok(BLOCKED)
     }
 
+    async fn seal_csi(
+        &self,
+        image: &BaseImage,
+        mut status: BaseImageStatus,
+        source: CloneSource,
+        capacity: u64,
+    ) -> Result<Duration> {
+        anyhow::ensure!(
+            status.sha256.as_deref().is_some_and(image_job::sha256_hex)
+                && status.size_bytes.is_some(),
+            "a sealed CSI image needs a verified write"
+        );
+        status.phase = ImagePhase::Sealed;
+        status.adopted = false;
+        status.capacity_bytes = Some(capacity);
+        status.message = format!("Sealed into {:?} {}.", source.kind, source.name);
+        status.source = Some(source);
+        // Persist the exact immutable source before deleting the report Job.
+        // A later reconcile can now clean up without starting a new write.
+        self.save(image, &status).await?;
+        self.clean(image).await?;
+        Ok(IDLE)
+    }
+
     async fn reconcile_csi(
         &self,
         csi: &CsiImages,
@@ -564,7 +599,10 @@ impl Importer {
         let name = image.name_any();
         let source = source_name(&image.spec.image, image.spec.generation);
         match status.phase {
-            ImagePhase::Retired | ImagePhase::Failed => return Ok(IDLE),
+            ImagePhase::Retired | ImagePhase::Failed => {
+                self.clean(image).await?;
+                return Ok(IDLE);
+            }
             ImagePhase::Sealed => {
                 // The operator refuses new clones of a retired generation; the
                 // source stays until the BaseImage is deleted.
@@ -575,6 +613,9 @@ impl Importer {
                     );
                     self.save(image, &status).await?;
                 }
+                // A failed cleanup can leave a completed Job behind. Keep
+                // Sealed terminal while retrying its UID-bound deletion.
+                self.clean(image).await?;
                 return Ok(IDLE);
             }
             _ => {}
@@ -614,6 +655,69 @@ impl Importer {
             self.save(image, &status).await?;
             return Ok(BUSY);
         }
+        // Sealing status records a verified write before the snapshot is
+        // created. A Ready owned snapshot remains sufficient when its Job
+        // report has already been cleaned up or the controller restarts.
+        if status.phase == ImagePhase::Sealing && csi.snapshot_class.is_some() {
+            match self.cluster.image_snapshot(image).await? {
+                Owned::Foreign => {
+                    return self
+                        .blocked(
+                            image,
+                            &mut status,
+                            format!("VolumeSnapshot {source} is not this BaseImage's."),
+                        )
+                        .await;
+                }
+                Owned::Ours(snapshot) => {
+                    if snapshot.source_claim.as_deref() != Some(source.as_str())
+                        || snapshot.deleting
+                        || status.source.as_ref().is_some_and(|prior| {
+                            prior.kind != CloneSourceKind::VolumeSnapshot
+                                || prior.name != source
+                                || prior.uid != snapshot.uid
+                        })
+                    {
+                        return self
+                            .blocked(
+                                image,
+                                &mut status,
+                                format!("VolumeSnapshot {source} has a different source or UID."),
+                            )
+                            .await;
+                    }
+                    if !snapshot.ready {
+                        return Ok(BUSY);
+                    }
+                    if !status.sha256.as_deref().is_some_and(image_job::sha256_hex) {
+                        return self
+                            .blocked(
+                                image,
+                                &mut status,
+                                format!("VolumeSnapshot {source} has no verified write digest."),
+                            )
+                            .await;
+                    };
+                    let capacity = snapshot
+                        .restore_bytes
+                        .or(claim.capacity_bytes)
+                        .unwrap_or_else(|| stage_capacity(size));
+                    return self
+                        .seal_csi(
+                            image,
+                            status,
+                            CloneSource {
+                                kind: CloneSourceKind::VolumeSnapshot,
+                                name: source,
+                                uid: snapshot.uid,
+                            },
+                            capacity,
+                        )
+                        .await;
+                }
+                Owned::Absent => {}
+            }
+        }
         // 3. Write onto that exact claim.
         let write_name = write_job_name(&name);
         let write = self.cluster.job(image, &write_name).await?;
@@ -626,36 +730,44 @@ impl Importer {
                 self.save(image, &status).await?;
                 return Ok(BUSY);
             }
-            Some(JobState::Running) => return Ok(BUSY),
+            Some(JobState::Running | JobState::Deleting) => return Ok(BUSY),
             Some(JobState::Failed(message)) => {
                 let text = serde_json::from_str::<Failure>(message)
                     .map(|f| f.message)
                     .unwrap_or_else(|_| "the write Job failed".into());
+                let next = self
+                    .attempt_failed(image, &mut status, format!("Write: {text}"), false)
+                    .await?;
                 self.cluster
                     .delete_job(image, &write_name, write.as_ref())
                     .await?;
-                return self
-                    .attempt_failed(image, &mut status, format!("Write: {text}"), false)
-                    .await;
+                return Ok(next);
             }
             Some(JobState::Succeeded(message)) => {
                 let same_claim = write
                     .as_ref()
                     .is_some_and(|job| job.claim_uid.as_deref() == Some(claim.uid.as_str()));
                 match serde_json::from_str::<Written>(message) {
-                    Ok(w) if same_claim && w.size_bytes == size && w.sha256.len() == 64 => w,
+                    Ok(w)
+                        if same_claim
+                            && w.size_bytes == size
+                            && image_job::sha256_hex(&w.sha256) =>
+                    {
+                        w
+                    }
                     _ => {
-                        self.cluster
-                            .delete_job(image, &write_name, write.as_ref())
-                            .await?;
-                        return self
+                        let next = self
                             .attempt_failed(
                                 image,
                                 &mut status,
                                 format!("Write: no valid report for the image volume {source}"),
                                 false,
                             )
-                            .await;
+                            .await?;
+                        self.cluster
+                            .delete_job(image, &write_name, write.as_ref())
+                            .await?;
+                        return Ok(next);
                     }
                 }
             }
@@ -716,17 +828,20 @@ impl Importer {
                 }
             },
         };
-        let ((kind, uid), name) = (sealed, source);
-        status.phase = ImagePhase::Sealed;
-        status.adopted = false;
+        let (kind, uid) = sealed;
         status.size_bytes = Some(size);
-        status.capacity_bytes = Some(capacity);
         status.sha256 = Some(written.sha256);
-        status.message = format!("Sealed into {kind:?} {name}.");
-        status.source = Some(CloneSource { kind, name, uid });
-        self.clean(image).await?;
-        self.save(image, &status).await?;
-        Ok(BUSY)
+        self.seal_csi(
+            image,
+            status,
+            CloneSource {
+                kind,
+                name: source,
+                uid,
+            },
+            capacity,
+        )
+        .await
     }
 }
 

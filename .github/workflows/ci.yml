@@ -3,8 +3,7 @@
 # non-matrix jobs, and keep this workflow free of path filters, or a required
 # check never reports.
 #
-# Each job runs one stage of contrib/check-runtime.sh, so CI and local checks
-# run the same commands.
+# The jobs use contrib/check-runtime.sh to run the same checks as local builds.
 #
 # No third-party action is used, only GitHub's own (actions/*).
 # There is no build cache: every job builds from a clean checkout.
@@ -58,7 +57,7 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy
           rustup default "$RUST_TOOLCHAIN"
-      - run: bash contrib/check-runtime.sh clippy
+      - run: bash contrib/check-runtime.sh clippy packages
 
   test:
     name: test

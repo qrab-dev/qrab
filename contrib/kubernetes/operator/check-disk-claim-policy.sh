@@ -19,9 +19,12 @@ cleanup() {
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 expect_denied() {
-  local what=$1; shift
-  if "$@" >/dev/null 2>&1; then fail "$what was allowed"; fi
-  echo "ok: $what denied"
+  local what=$1 output; shift
+  if output=$("$@" 2>&1); then fail "$what was allowed"; fi
+  case $output in
+    *"ValidatingAdmissionPolicy '$policy'"*"denied request:"*) echo "ok: $what denied by $policy" ;;
+    *) fail "$what was refused for another reason: $output" ;;
+  esac
 }
 expect_allowed() {
   local what=$1; shift

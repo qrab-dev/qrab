@@ -82,7 +82,7 @@ pub(crate) fn flag<'a>(args: &'a [String], name: &str) -> Result<&'a str> {
     found.with_context(|| format!("{name} is required"))
 }
 
-fn sha256_hex(value: &str) -> bool {
+pub(crate) fn sha256_hex(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()

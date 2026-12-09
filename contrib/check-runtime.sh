@@ -15,29 +15,40 @@
 #           feature unification cannot hide a missing feature edge
 # Without a stage it runs all of them but advisories, deny only when
 # cargo-deny is installed.
-# CI runs fmt, test, clippy and deny, one stage per required check
-# (.github/workflows/ci.yml), and advisories on a schedule
-# (.github/workflows/advisories.yml); packages runs locally.
+# Required CI runs fmt, test, clippy and deny. The Clippy job also runs
+# packages (.github/workflows/ci.yml). Advisories run on a separate
+# schedule (.github/workflows/advisories.yml).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # The workspace's packages. Those with default features are also checked
 # without them: that is the build of a checkout that leaves those features
 # out.
+workspace_metadata=$(cargo metadata --locked --no-deps --format-version 1)
 workspace_packages() {
-    cargo metadata --no-deps --format-version 1 | python3 -c '
+    python3 -c '
 import json, sys
 for package in json.load(sys.stdin)["packages"]:
     if sys.argv[1] == "all" or package["features"].get("default"):
-        print(package["name"])' "$1"
+        print(package["name"])' "$1" <<< "$workspace_metadata"
 }
-mapfile -t packages < <(workspace_packages all)
-mapfile -t without_defaults < <(workspace_packages defaulted)
+package_names=$(workspace_packages all)
+if [[ -z "$package_names" ]]; then
+    printf 'Cargo metadata listed no workspace packages.\n' >&2
+    exit 1
+fi
+mapfile -t packages <<< "$package_names"
+defaulted_names=$(workspace_packages defaulted)
+without_defaults=()
+if [[ -n "$defaulted_names" ]]; then
+    mapfile -t without_defaults <<< "$defaulted_names"
+fi
 
 stage_fmt() {
     cargo fmt ${packages[@]/#/-p } --check
 }
 
 stage_test() {
+    bash contrib/tests/check-runtime-packages.sh
     cargo test --locked --workspace
     for package in "${without_defaults[@]}"; do
         cargo test --locked -p "$package" --no-default-features

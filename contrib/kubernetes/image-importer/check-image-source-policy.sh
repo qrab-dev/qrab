@@ -21,9 +21,12 @@ cleanup() {
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 expect_denied() {
-  local what=$1; shift
-  if "$@" >/dev/null 2>&1; then fail "$what was allowed"; fi
-  echo "ok: $what denied"
+  local what=$1 output; shift
+  if output=$("$@" 2>&1); then fail "$what was allowed"; fi
+  case $output in
+    *"ValidatingAdmissionPolicy '$policy'"*"denied request:"*) echo "ok: $what denied by $policy" ;;
+    *) fail "$what was refused for another reason: $output" ;;
+  esac
 }
 expect_allowed() {
   local what=$1; shift
@@ -118,7 +121,7 @@ expect_denied "deleting the image claim" kubectl -n "$ns" delete pvc image-cirro
 expect_denied "deleting a hand-made claim" kubectl -n "$ns" delete pvc image-cirros-g9 --as="$sa" --wait=false
 if $snapshots; then
   expect_denied "a snapshot of another claim" sh -c "$funcs; image_snapshot image-cirros-g1 1 $g1 image-cirros-g9 | create_as_importer"
-  expect_denied "a snapshot labelled with another BaseImage's UID" sh -c "$funcs; image_snapshot image-cirros-g1 1 $g2 image-cirros-g1 | create_as_importer"
+  expect_denied "a snapshot labelled with another BaseImage's UID" sh -c "$funcs; image_snapshot image-cirros-g1 1 $g1 image-cirros-g1 | sed \"s/owner-uid: '$g1'/owner-uid: '$g2'/\" | create_as_importer"
   expect_allowed "snapshotting cirros-g1's image claim" sh -c "$funcs; image_snapshot image-cirros-g1 1 $g1 image-cirros-g1 | create_as_importer"
   expect_denied "deleting the image snapshot" kubectl -n "$ns" delete volumesnapshot image-cirros-g1 --as="$sa" --wait=false
 else
