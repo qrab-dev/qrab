@@ -5,6 +5,8 @@ Kubernetes cluster. The manager supervises QEMU and swtpm, and the VM boots
 through UEFI with a persistent TPM 2.0, the demo guest by default.
 Redfish, from the manager image too, serves the VM's management API behind
 the names and passwords of local accounts.
+The BMC, also from that image, serves a browser console to the same
+accounts.
 It is a small subset of qrab;
 [What standalone supports](#what-standalone-supports) lists what is left out.
 
@@ -23,15 +25,18 @@ It is a small subset of qrab;
 | `accounts` | A copy of the account file into the `accounts` volume, readable by UID 10001 alone, then exits | none | the account file (read-only), `accounts` |
 | `manager` | `qrab-manager run --config /etc/qrab/vm.json`: QEMU, swtpm, status and the control socket | none | `vm.json` (read-only), `state` at `/var/lib/qrab`, `control` at `/run/qrab-control`, tmpfs `/run/qrab` and `/tmp` |
 | `redfish` | `qrab-redfish --socket /run/qrab-control/manager/control.sock` on `127.0.0.1:8081`, checking passwords against the account file | host | `control`, `accounts` (read-only) |
+| `bmc` | `qrab-bmc --socket /run/qrab-control/manager/control.sock` on `127.0.0.1:8080`, signing its users in through Redfish and forwarding `/bmc/redfish` to it | host | `control` |
 
 The manager has no network: the VM has no NIC and the manager opens no TCP
 listener. QMP, VNC and the swtpm sockets stay in the manager's private
 `/run/qrab`. The manager's control socket, on the `control` volume, is the
 only way in ([Managing the VM](#managing-the-vm)).
 Redfish sees only the control socket.
+The BMC sees only that socket too.
 Redfish's plain HTTP listeners must bind a loopback address (it refuses to
 start otherwise), so it shares the host's network namespace and listens on
 the host's `127.0.0.1`.
+The BMC's listener must as well, and shares that namespace too.
 That namespace is the host's whole network, not only its loopback: a
 service in it can reach every address the host can, and every local user
 can reach its listeners.
@@ -41,6 +46,7 @@ the default capabilities, gives the volumes to that user and exits.
 `accounts` runs as root the same way, copies the account file and exits, so
 the file on the host needs no particular owner.
 `redfish` waits for the manager's control socket, and restarts if it exits.
+So does `bmc`.
 
 ## Prerequisites
 
@@ -92,12 +98,16 @@ one holding `compose.yaml`; run the commands below there. Edit it:
 | `QRAB_ACCOUNTS_FILE` | The account file instead of `./accounts.json` ([Accounts](#accounts)) |
 | `QRAB_REDFISH_PORT`, `QRAB_REDFISH_METRICS_PORT` | Redfish's host loopback ports, default 8081 and 9181 |
 | `QRAB_REDFISH_PUBLIC_DISCOVERY` | `true` serves the Redfish version object and service root without credentials |
+| `QRAB_BMC_PORT` | The BMC's host loopback port, default 8080 |
+| `QRAB_BMC_PUBLIC_URL` | The console's browser origin; default `http://localhost:<QRAB_BMC_PORT>` |
+| `QRAB_BMC_ALLOW_LOOPBACK_HTTP` | `true` (default) permits that plain-HTTP loopback origin; set `false` with an HTTPS origin |
 | `QRAB_VM_CONFIG` | Another VM config file instead of `./vm.json` |
 | `QRAB_KVM_GROUP` | With `compose.kvm.yaml`, the group that may open `/dev/kvm` |
 
 `compose.yaml` turns these into the services' own settings.
 `qrab-redfish --help` lists every setting Redfish reads, one per line, to
 add to the `environment` of its service.
+`qrab-bmc --help` does the same for the BMC.
 
 ### Accounts
 
@@ -106,6 +116,7 @@ password; it never holds a password itself. Admins get every power action;
 viewers read status, events and the redacted configuration.
 Their event data leaves out the addresses of network clients and
 listeners, such as a VNC connection's.
+Only admins get the BMC's console.
 `qrab-redfish account` makes a file with one account from the password on
 its standard input, and prints the file. Read the password without echo, so
 that it stays out of the shell's history and the process list:
@@ -139,6 +150,7 @@ that, or when too many checks are waiting, Redfish answers 503 with
 `Retry-After`. Changes to the file take effect when `accounts` and `redfish`
 run again (`podman-compose up -d --force-recreate accounts redfish`), which
 also ends every Redfish session.
+That ends every sign-in to the BMC too.
 
 ### The VM
 
@@ -156,6 +168,7 @@ manager reads strict JSON and refuses unknown fields:
 | `uefi` | Boot through OVMF: `{}` boots the image's demo disk with the default firmware; `"boot_disk"` names another read-only image, and `"code"` and `"vars_template"` other firmware files |
 | `uefi.secure_boot_capable` | `true` declares that `"code"` is a Secure Boot build, such as the image's `/opt/qrab/firmware/OVMF_CODE_4M.secboot.fd`, and turns on SMM and protected flash. Secure Boot itself also needs keys enrolled in the VM's variable store; the default template has none |
 | `tpm` | A persistent swtpm TPM 2.0 (`{}`) |
+| `console` | The graphical console that the BMC serves, on a private VNC socket |
 | `disk` | An optional disk: `{"path": "/absolute/file-or-device", "format": "raw" or "qcow2", "read_only": false}`, added to the manager's volumes |
 | `startup_timeout_secs`, `shutdown_grace_secs` | How long swtpm and QEMU may take to start (1 to 300 seconds), and how long the guest has to shut down before QEMU is stopped |
 
@@ -184,6 +197,7 @@ file, and fails, naming the variable, when `.env` does not set
 `QRAB_MANAGER_IMAGE`.
 Without the account file, `accounts` exits naming it and Redfish does not
 run, so nobody can sign in; the VM still starts.
+So does the BMC's page.
 
 The manager is healthy while its heartbeat is fresh, including when the VM is
 paused or powered off. `ready` additionally requires a running guest:
@@ -223,6 +237,85 @@ echo '{"op": "action", "action": "powerdown"}' |
 
 A powered-off VM stays off inside the running manager until `on`, with the
 same TPM and UEFI variables.
+
+## The console
+
+Open `http://localhost:8080` on the same machine, sign in with an account's
+name and password, and choose **Connect console**. The page's power controls
+and panels go through Redfish. Use exactly the origin of
+`QRAB_BMC_PUBLIC_URL`: the BMC checks the browser's `Origin`, and its cookies
+belong to that host name, so `http://127.0.0.1:8080` does not work with the
+default `localhost`.
+
+The BMC passes the name and password to Redfish, which checks them and
+opens a Redfish session for the sign-in. The BMC keeps that session's token
+on its side, with the browser's session; the browser gets only an HttpOnly
+cookie, and logging out ends both. A sign-in ends 15 minutes after the
+page's last request, a day after it began, when `redfish` restarts, or at
+logout. The page reads the VM's status every 3 seconds while it is
+visible, so a page left hidden reaches the 15 minutes. A closed page's
+sign-in ends sooner, with its Redfish session, which 10 minutes without use
+end.
+Its event stream and an open console check the sign-in every second,
+which keeps the Redfish session in use, and close when it ends. On the
+default loopback origin the session cookie is
+`qrab-dev-session`, HttpOnly and SameSite=Lax but not `Secure`, since the
+page is plain HTTP; on an HTTPS origin it is `__Host-qrab-session` and
+`Secure`. Browsers keep cookies per host name, not per port, so two BMCs on
+one machine need different host names in `QRAB_BMC_PUBLIC_URL` (`localhost`
+and `127.0.0.1`, say).
+
+The listeners are plain HTTP on the host's loopback: passwords and session
+cookies cross only that loopback, which other local users can connect to but
+not read. From another machine, either forward both ports over SSH and keep
+the loopback origin:
+
+```sh
+ssh -L 8080:127.0.0.1:8080 -L 8081:127.0.0.1:8081 vm-host
+```
+
+or put an HTTPS reverse proxy on the host in front of the loopback listeners,
+and set `QRAB_BMC_PUBLIC_URL` to its origin and
+`QRAB_BMC_ALLOW_LOOPBACK_HTTP=false`. Route `/redfish` to Redfish and
+everything else, including the `/api/console` WebSocket, to the BMC,
+preserving `Host` and `Origin`. For example, with Caddy:
+
+```text
+vm1.example.com {
+	handle /redfish* {
+		reverse_proxy 127.0.0.1:8081
+	}
+	reverse_proxy 127.0.0.1:8080
+}
+```
+
+### Checking the console
+
+`contrib/tests/console-drive.py` drives this console the way a person does,
+against the guest this stack is running: it signs in with an admin
+account, connects, and checks that the display is drawn and lit, that
+typing with Shift and pointer motion arrive inside the guest, that both
+scale modes resize it, that the page raises no Content-Security-Policy
+violation, and that **Ctrl Alt Del** restarts the guest with the console
+still connected. Keyboard and pointer are proven by the guest echoing a
+marker to its serial port, so a check passes only if the keystrokes really
+arrived. It also checks every panel, presses every power and guest-agent
+button, and signs out. It restarts the VM and powers it off several times,
+and leaves it running.
+
+It needs this stack up, a Chromium executable, and
+[Playwright](https://playwright.dev/python/) for Python. The password comes
+from a file you supply; the test stores none.
+
+```sh
+python3 contrib/tests/console-drive.py --origin http://localhost:8080 \
+  --name admin --password-file ./password --serial qrab_manager_1 \
+  --browser /path/to/chromium
+```
+
+`--serial` is the manager container, whose log carries the guest's serial
+console; the test reads it with `podman logs`. Use the origin of
+`QRAB_BMC_PUBLIC_URL`, as a browser must.
 
 ## Redfish
 
@@ -302,6 +395,7 @@ its own (`podman-compose -p <name>`).
 The `accounts` volume holds the copy of the account file, which `accounts`
 replaces on every start.
 Each VM also needs its own Redfish ports.
+Each BMC needs a port of its own too.
 
 ## What standalone supports
 
@@ -316,6 +410,8 @@ Supported:
 - the native Redfish API with local accounts and their admin and viewer
   roles, by HTTP Basic or Redfish sessions: power, status, events and SSE,
   the live metric report, the guest agent and boot override;
+- the BMC browser console with the same accounts (display, keyboard and
+  tablet, power controls);
 - the manager's probes as health checks.
 
 Not supported:
@@ -350,15 +446,29 @@ The manager also reads these settings from its environment, which
   `invalid Redfish local account file` or
   `unsupported Redfish Argon2id hash policy`: make the file as
   [Accounts](#accounts) shows.
+  The BMC's sign-in then answers that the VM's Redfish service is
+  unavailable.
 - Redfish answers 503 with `Retry-After` to a password: that name has had
   too many wrong passwords, or too many password checks are waiting. Wait
   as long as `Retry-After` says, or sign in once and use a session.
+  The BMC's sign-in then says that the VM's Redfish service is unavailable.
 - Redfish answers 503 without `Retry-After` to a new session: the account
   already holds 16 sessions. `DELETE` some, or wait 10 minutes for the
   unused ones to end.
+  The BMC's sign-in then says that the VM's Redfish service is unavailable.
 - A scrape of the Prometheus metrics gets 421: it addressed the host by
   another name than `localhost`; scrape `127.0.0.1` or `localhost`.
 - `Address already in use`: another process holds a port on the host's
   loopback; change `QRAB_REDFISH_PORT` or `QRAB_REDFISH_METRICS_PORT`.
+  For `bmc`, change `QRAB_BMC_PORT`.
+- The sign-in or every action is refused: the page was opened at another
+  origin than `QRAB_BMC_PUBLIC_URL` (`127.0.0.1` instead of `localhost`,
+  say), or a reverse proxy does not preserve `Host` and `Origin`.
+- The page's events say `Disconnected`: Redfish refused its event stream,
+  since the account already keeps four streams open, in other tabs or
+  clients, or eight are open in all. Close some and reload the page.
+- The console closes and the page asks you to sign in again: the sign-in
+  ended, 15 minutes after the page's last request (it makes none while
+  its tab is hidden), a day after it began, or when `redfish` restarted.
 - The manager cannot open `/dev/kvm`: see [The VM](#the-vm) for the group,
   or set `"accelerator": "tcg"`.

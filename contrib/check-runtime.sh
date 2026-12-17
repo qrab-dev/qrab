@@ -49,6 +49,8 @@ stage_fmt() {
 
 stage_test() {
     bash contrib/tests/check-runtime-packages.sh
+    # No Rust test loads the console's wasm client, so check that it builds.
+    sh contrib/build-console.sh >/dev/null
     cargo test --locked --workspace
     for package in "${without_defaults[@]}"; do
         cargo test --locked -p "$package" --no-default-features

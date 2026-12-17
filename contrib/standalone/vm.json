@@ -5,6 +5,7 @@
   "accelerator": "tcg",
   "uefi": {},
   "tpm": {},
+  "console": true,
   "state_dir": "/var/lib/qrab",
   "runtime_dir": "/run/qrab",
   "control_socket": true,

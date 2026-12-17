@@ -7,6 +7,8 @@ default-members = [
     "projects/operator",
     "projects/dashboard",
     "projects/qrab-guest-agent",
+    "projects/rfb",
+    "projects/console-ui",
     "projects/node-agent",
 ]
 members = [
@@ -16,8 +18,23 @@ members = [
     "projects/operator",
     "projects/dashboard",
     "projects/qrab-guest-agent",
+    "projects/rfb",
+    "projects/console-ui",
+    "projects/rfb-wasm",
+    "projects/console-wasm",
     "projects/node-agent",
 ]
+
+# The console's wasm bundle is served to a browser, so it is built for size.
+# Its own profile, not an override of `release`: the manager, operator and
+# agents are long-running binaries that want the optimiser's usual choices.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
 
 [workspace.package]
 edition = "2024"
@@ -25,6 +42,9 @@ rust-version = "1.95"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+# The console pages' markup, rendered on the server.
+dioxus = { version = "=0.7.10", default-features = false, features = ["macro", "html", "signals", "hooks"] }
+dioxus-ssr = "=0.7.10"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

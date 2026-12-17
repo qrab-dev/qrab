@@ -6,12 +6,17 @@ COPY contrib/images/cargo-fresh /usr/local/bin/cargo-fresh
 ARG QRAB_REVISION=unknown
 COPY Cargo.toml Cargo.lock ./
 COPY projects ./projects
+# The console's wasm client is built from source here, not shipped prebuilt.
+COPY contrib/build-console.sh ./contrib/build-console.sh
 RUN --mount=type=cache,id=qrab-cargo-registry,target=/usr/local/cargo/registry --mount=type=cache,id=qrab-manager-target,target=/src/target,sharing=locked cargo-fresh prepare \
     && cargo build --release --locked -p qrab-manager --bin qrab-manager \
+        -p qrab-bmc --bin qrab-bmc \
         -p qrab-redfish --bin qrab-redfish \
     && rustup target add x86_64-unknown-linux-musl \
     && cargo build --release --locked --target x86_64-unknown-linux-musl -p qrab-guest-agent --bin qrab-guest-agent \
+    && sh contrib/build-console.sh \
     && cargo-fresh collect "$QRAB_REVISION" /out /src/target/release/qrab-manager \
+        /src/target/release/qrab-bmc \
         /src/target/release/qrab-redfish \
         /src/target/x86_64-unknown-linux-musl/release/qrab-guest-agent
 
@@ -51,8 +56,11 @@ RUN sh /usr/local/libexec/qrab-apt-https && apt-get update --error-on=any \
     && dpkg-query -W qemu-system-x86 qemu-utils qemu-block-extra ovmf swtpm libtpms0 > /usr/share/doc/qrab-manager/runtime-packages.txt \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=manager-build /out/qrab-manager /usr/local/bin/qrab-manager
+COPY --from=manager-build /out/qrab-bmc /usr/local/bin/qrab-bmc
 COPY --from=manager-build /out/qrab-redfish /usr/local/bin/qrab-redfish
 COPY --from=manager-build /out/build-revision /usr/share/qrab/build-revision
+COPY --from=manager-build /src/projects/bmc/assets /opt/qrab/bmc/assets
+ENV BMC_ASSETS_DIR=/opt/qrab/bmc/assets
 COPY --from=demo-guest /out /opt/qrab/demo
 COPY contrib/images/vm.json /etc/qrab/vm.json
 USER 10001:10001

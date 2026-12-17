@@ -93,10 +93,12 @@ fi
 if [ "$(ls /sys/class/net)" = lo ]; then echo QRAB_GUEST_NO_NIC_OK; fi
 # The fixture offers a root shell only inside this disposable VM, and QEMU has
 # no NIC.
+# Console access is authenticated by the BMC.
 # USB tablet events are available through /dev/input; a graphical guest can
 # use them as an absolute pointer.
 export TERM=linux
 printf '\033[2J\033[Hqrab VM console\n\nRAM-only Linux guest. Guest networking is disabled.\n' >/dev/tty1
+printf 'Keyboard and USB pointer are connected through the BMC.\n' >/dev/tty1
 printf '\n' >/dev/tty1
 trap 'poweroff -f' TERM INT
 while :; do setsid sh -c 'exec /bin/sh -i </dev/tty1 >/dev/tty1 2>&1' & wait "$!"; done

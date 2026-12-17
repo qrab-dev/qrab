@@ -8,3 +8,43 @@ publish = false
 
 [lib]
 name = "bmc"
+
+[[bin]]
+name = "qrab-bmc"
+path = "src/main.rs"
+
+[dependencies]
+qrab-console-ui = { path = "../console-ui" }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "signal", "net", "time", "sync", "io-util", "fs"] }
+qrab-manager = { workspace = true }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+# One HTTP/1.1 connection per Redfish exchange.
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+# Session IDs and CSRF tokens, and the constant-time check of the latter.
+getrandom = "0.4"
+subtle = "2"
+# The expiry of a Redfish session.
+jiff = { version = "0.2", default-features = false, features = ["serde", "std"] }
+# The paths the bridge's guards read.
+percent-encoding = "2"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tempfile = { workspace = true }
+qapi-protocol = { workspace = true }
+qapi = { workspace = true }
+tokio-tungstenite = "0.29"
+
+# cargo-machete matches dependencies by package name; these are used
+# through their library names (qrab-manager as `manager`).
+[package.metadata.cargo-machete]
+ignored = [
+    "qrab-manager",
+    # qrab-console-ui as `console_ui`
+    "qrab-console-ui",
+]

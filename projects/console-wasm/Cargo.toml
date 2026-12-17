@@ -1,0 +1,52 @@
+[package]
+name = "qrab-console-wasm"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The BMC console page's behaviour: the panels, streams, power controls and input wiring, compiled to WebAssembly"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+qrab-rfb-wasm = { path = "../rfb-wasm" }
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4.57"
+js-sys = "0.3.107"
+serde_json = { workspace = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+[dependencies.web-sys]
+version = "0.3.107"
+features = [
+    "CssStyleDeclaration",
+    "Document",
+    "DomRect",
+    "DomTokenList",
+    "Element",
+    "Event",
+    "EventSource",
+    "EventTarget",
+    "Headers",
+    "HtmlButtonElement",
+    "HtmlCanvasElement",
+    "HtmlCollection",
+    "HtmlDetailsElement",
+    "HtmlElement",
+    "HtmlInputElement",
+    "KeyboardEvent",
+    "Location",
+    "MessageEvent",
+    "MouseEvent",
+    "Node",
+    "NodeList",
+    "Request",
+    "RequestInit",
+    "Response",
+    "ResizeObserver",
+    "Storage",
+    "SubmitEvent",
+    "Window",
+]

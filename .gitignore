@@ -1,1 +1,6 @@
 /target
+
+# The console's wasm client, built by contrib/build-console.sh
+/projects/bmc/assets/boot.js
+/projects/bmc/assets/qrab_console_wasm.js
+/projects/bmc/assets/qrab_console_wasm_bg.wasm

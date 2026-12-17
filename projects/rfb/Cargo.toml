@@ -1,0 +1,10 @@
+[package]
+name = "qrab-rfb"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "RFB 3.8 client decoding for qrab's VM console, independent of any browser or transport"
+publish = false
+
+[dependencies]
