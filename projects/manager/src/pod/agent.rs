@@ -234,7 +234,7 @@ async fn worker(
             }
             Err(error) => status.send_modify(|s| {
                 s.connected = false;
-                s.last_error = Some(error.to_string());
+                s.last_error = Some(Error::from(error).to_string());
             }),
         }
         let retry = tokio::time::sleep(timings.retry);
@@ -404,8 +404,9 @@ async fn reboot(qga: &mut Qga) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pod::mock::{agent_answers, greet, info};
+    use qapi::{QapiCommand, qga::GuestAgentCommandInfo};
     use qapi_protocol::server::QgaSession;
-    use serde_json::json;
     use tokio::net::UnixListener;
 
     fn fast() -> AgentTimings {
@@ -429,14 +430,15 @@ mod tests {
 
     async fn accept(listener: &UnixListener) -> QgaSession {
         let mut session = QgaSession::accept(listener).await.unwrap();
-        session.handle_sync().await.unwrap();
-        let (name, _) = session.recv_command().await.unwrap();
-        assert_eq!(name, "guest-info");
+        greet(&mut session, "11.1.3-qrab").await;
         session
-            .send_return(json!({"version":"11.1.3-qrab","supported_commands":[]}))
-            .await
-            .unwrap();
-        session
+    }
+
+    /// `guest-shutdown` as an agent lists it, which never answers it.
+    fn shutdown(enabled: bool) -> GuestAgentCommandInfo {
+        let mut command = GuestAgentCommandInfo::new(enabled, GuestShutdown::NAME.into());
+        command.success_response = Some(false);
+        command
     }
 
     async fn wait_connected(agent: &GuestAgent, connected: bool) {
@@ -462,31 +464,32 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         let server = tokio::spawn(async move {
             let mut session = accept(&listener).await;
-            let expected = [
-                ("guest-ping", json!({}), json!({})),
-                (
-                    "guest-fsfreeze-freeze-list",
-                    json!({"mountpoints":["/data"]}),
-                    json!(1),
-                ),
-                ("guest-fsfreeze-status", json!({}), json!("frozen")),
-                ("guest-fsfreeze-thaw", json!({}), json!(1)),
-                (
-                    "qrab-update-trigger",
-                    json!({"args":["v2"]}),
-                    json!({
-                    "state":"running","run-id":4,"args":["v2"],"started-unix-ms":1,
-                    "finished-unix-ms":null,"exit-code":null,"signal":null,"error":null,
-                    "output":"","output-truncated":false,"hook-installed":true,"agent-version":"0.1.0"}),
-                ),
-            ];
-            for (name, args, reply) in expected {
-                let (got, got_args) = session.recv_command().await.unwrap();
-                assert_eq!((got.as_str(), &got_args), (name, &args));
-                session.send_return(reply).await.unwrap();
-            }
+            let mut freeze = GuestFsfreezeFreezeList::default();
+            freeze.mountpoints = Some(vec!["/data".into()]);
+            let update = QrabUpdateTrigger {
+                args: vec!["v2".into()],
+            };
+            let started = UpdateStatus {
+                state: UpdateState::Running,
+                run_id: 4,
+                args: update.args.clone(),
+                started_unix_ms: Some(1),
+                hook_installed: true,
+                agent_version: "0.1.0".into(),
+                ..Default::default()
+            };
+            agent_answers(&mut session, &GuestPing::default(), &()).await;
+            agent_answers(&mut session, &freeze, &1).await;
+            agent_answers(
+                &mut session,
+                &GuestFsfreezeStatusCommand::default(),
+                &GuestFsfreezeStatus::Frozen,
+            )
+            .await;
+            agent_answers(&mut session, &GuestFsfreezeThaw::default(), &1).await;
+            agent_answers(&mut session, &update, &started).await;
             let (name, _) = session.recv_command().await.unwrap();
-            assert_eq!(name, "qrab-update-status");
+            assert_eq!(name, QrabUpdateStatus::NAME);
             session
                 .send_error(
                     "CommandNotFound",
@@ -549,9 +552,7 @@ mod tests {
             let _ = first.recv_command().await.unwrap();
             drop(first);
             let mut second = accept(&listener).await;
-            let (name, _) = second.recv_command().await.unwrap();
-            assert_eq!(name, "guest-fsfreeze-thaw");
-            second.send_return(json!(0)).await.unwrap();
+            agent_answers(&mut second, &GuestFsfreezeThaw::default(), &0).await;
             let _ = second.recv_command().await;
         });
         wait_connected(&agent, true).await;
@@ -571,13 +572,20 @@ mod tests {
         let server = tokio::spawn(async move {
             let mut session = accept(&listener).await;
             let (name, _) = session.recv_command().await.unwrap();
-            assert_eq!(name, "guest-fsfreeze-status");
+            assert_eq!(name, GuestFsfreezeStatusCommand::NAME);
             // Answered after its caller gave up, but within the read bound.
             tokio::time::sleep(Duration::from_millis(150)).await;
-            session.send_return(json!("frozen")).await.unwrap();
-            let (name, _) = session.recv_command().await.unwrap();
-            assert_eq!(name, "guest-fsfreeze-status");
-            session.send_return(json!("thawed")).await.unwrap();
+            let frozen = GuestFsfreezeStatus::Frozen;
+            session
+                .send_reply::<GuestFsfreezeStatusCommand>(&frozen)
+                .await
+                .unwrap();
+            agent_answers(
+                &mut session,
+                &GuestFsfreezeStatusCommand::default(),
+                &GuestFsfreezeStatus::Thawed,
+            )
+            .await;
             let _ = session.recv_command().await;
         });
         wait_connected(&agent, true).await;
@@ -595,6 +603,33 @@ mod tests {
         );
         // The same session served both: no reconnect was needed.
         assert_eq!(agent.status().connected_since_unix_ms, since);
+        drop(agent);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_reply_of_the_wrong_type_does_not_fill_the_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qga.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let agent = GuestAgent::spawn(path, fast());
+        let server = tokio::spawn(async move {
+            let mut session = accept(&listener).await;
+            let (name, _) = session.recv_command().await.unwrap();
+            assert_eq!(name, "qrab-update-status");
+            let state = format!("\u{1b}[2J\n{}", "x".repeat(10_000));
+            let reply = serde_json::json!({"state": state});
+            session.send_return(reply).await.unwrap();
+            let _ = session.recv_command().await;
+        });
+        wait_connected(&agent, true).await;
+        let error = call(&agent, AgentOp::UpdateStatus).await.unwrap_err();
+        let shown = agent.status().last_error.unwrap();
+        for text in [error.to_string(), shown] {
+            assert!(text.contains("unknown variant"), "{text}");
+            assert!(text.chars().count() <= 1025, "{} bytes", text.len());
+            assert!(!text.contains(char::is_control), "{text:?}");
+        }
         drop(agent);
         server.abort();
     }
@@ -621,15 +656,13 @@ mod tests {
                 .await
                 .unwrap();
             let mut second = QgaSession::from_stream(stream);
-            second.handle_sync().await.unwrap();
-            assert_eq!(second.recv_command().await.unwrap().0, "guest-info");
-            second
-                .send_return(json!({"version":"11.1.3","supported_commands":[]}))
-                .await
-                .unwrap();
-            let (name, _) = second.recv_command().await.unwrap();
-            assert_eq!(name, "guest-fsfreeze-status");
-            second.send_return(json!("thawed")).await.unwrap();
+            greet(&mut second, "11.1.3").await;
+            agent_answers(
+                &mut second,
+                &GuestFsfreezeStatusCommand::default(),
+                &GuestFsfreezeStatus::Thawed,
+            )
+            .await;
             let _ = second.recv_command().await;
         });
         wait_connected(&agent, true).await;
@@ -657,27 +690,18 @@ mod tests {
         let (host, guest) = tokio::net::UnixStream::pair().unwrap();
         let server = tokio::spawn(async move {
             let mut session = QgaSession::from_stream(guest);
-            session.handle_sync().await.unwrap();
-            assert_eq!(session.recv_command().await.unwrap().0, "guest-info");
-            session
-                .send_return(json!({"version":"11.1.3","supported_commands":[]}))
-                .await
-                .unwrap();
-            assert_eq!(session.recv_command().await.unwrap().0, "guest-info");
-            session
-                .send_return(json!({"version":"11.1.3","supported_commands":[{
-                    "name":"guest-shutdown","enabled":true,"success-response":false
-                }]}))
-                .await
-                .unwrap();
-            assert_eq!(
-                session.recv_command().await.unwrap().0,
-                "guest-fsfreeze-status"
-            );
-            session.send_return(json!("thawed")).await.unwrap();
+            greet(&mut session, "11.1.3").await;
+            let commands = info("11.1.3", vec![shutdown(true)]);
+            agent_answers(&mut session, &GuestInfo::default(), &commands).await;
+            agent_answers(
+                &mut session,
+                &GuestFsfreezeStatusCommand::default(),
+                &GuestFsfreezeStatus::Thawed,
+            )
+            .await;
             let (name, args) = session.recv_command().await.unwrap();
-            assert_eq!(name, "guest-shutdown");
-            assert_eq!(args, json!({"mode":"reboot"}));
+            assert_eq!(name, GuestShutdown::NAME);
+            assert_eq!(args, serde_json::json!({"mode":"reboot"}));
             // No success reply exists for guest-shutdown. The client closes
             // this session and must later reconnect; delivery cannot be replayed.
             assert!(
@@ -703,30 +727,18 @@ mod tests {
             let (host, guest) = tokio::net::UnixStream::pair().unwrap();
             let server = tokio::spawn(async move {
                 let mut session = QgaSession::from_stream(guest);
-                session.handle_sync().await.unwrap();
-                assert_eq!(session.recv_command().await.unwrap().0, "guest-info");
-                session
-                    .send_return(json!({"version":"11.1.3","supported_commands":[]}))
-                    .await
-                    .unwrap();
-                assert_eq!(session.recv_command().await.unwrap().0, "guest-info");
-                session
-                    .send_return(json!({"version":"11.1.3","supported_commands":[{
-                        "name":"guest-shutdown","enabled":enabled,"success-response":false
-                    }]}))
-                    .await
-                    .unwrap();
+                greet(&mut session, "11.1.3").await;
+                let commands = info("11.1.3", vec![shutdown(enabled)]);
+                agent_answers(&mut session, &GuestInfo::default(), &commands).await;
                 if enabled {
-                    assert_eq!(
-                        session.recv_command().await.unwrap().0,
-                        "guest-fsfreeze-status"
-                    );
-                    session.send_return(json!(state)).await.unwrap();
+                    let (name, _) = session.recv_command().await.unwrap();
+                    assert_eq!(name, GuestFsfreezeStatusCommand::NAME);
+                    // By hand: no release since 1.1 has the "error" state.
+                    session.send_return(state.into()).await.unwrap();
                 }
                 // A successful subsequent ping proves no response-less reboot
                 // was dispatched and the preflight failure kept framing intact.
-                assert_eq!(session.recv_command().await.unwrap().0, "guest-ping");
-                session.send_return(json!({})).await.unwrap();
+                agent_answers(&mut session, &GuestPing::default(), &()).await;
             });
             let mut qga = Qga::from_stream(host).await.unwrap();
             assert!(reboot(&mut qga).await.is_err());

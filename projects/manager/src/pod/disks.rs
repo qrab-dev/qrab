@@ -228,7 +228,8 @@ mod tests {
 
     #[tokio::test]
     async fn growth_resizes_only_upward_and_retries_failures_with_backoff() {
-        use qapi_protocol::server::QmpSession;
+        use crate::pod::mock;
+        use qapi::QapiCommand;
         use std::sync::{Arc, Mutex};
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
@@ -239,14 +240,13 @@ mod tests {
         let fail = Arc::new(Mutex::new(true));
         let failing = fail.clone();
         let server = tokio::spawn(async move {
-            let mut session = QmpSession::accept(&listener).await.unwrap();
-            // QEMU 10.0 decodes `node-name` into node_name_legacy.
-            session.send_greeting(10, 0, 13).await.unwrap();
-            session.negotiate().await.unwrap();
+            let mut session = mock::qemu(&listener, (10, 0, 13)).await;
             let mut size: i64 = 67108864;
             while let Ok((name, arguments)) = session.recv_command().await {
                 match name.as_str() {
-                    "query-block" => {
+                    QueryBlock::NAME => {
+                        // The reply of a QEMU 10.0 as it is on the wire, whose
+                        // `node-name` decodes into node_name_legacy.
                         session.send_return(serde_json::json!([{
                             "device":"disk-root","type":"unknown","removable":false,"locked":false,
                             "inserted":{
@@ -260,7 +260,7 @@ mod tests {
                             }
                         }])).await.unwrap();
                     }
-                    "block_resize" => {
+                    BlockResize::NAME => {
                         seen.lock().unwrap().push(arguments.clone());
                         if *failing.lock().unwrap() {
                             session
@@ -269,10 +269,10 @@ mod tests {
                                 .unwrap();
                         } else {
                             size = arguments["size"].as_i64().unwrap();
-                            session.send_return(serde_json::json!({})).await.unwrap();
+                            session.send_reply::<BlockResize>(&()).await.unwrap();
                         }
                     }
-                    _ => session.send_return(serde_json::json!({})).await.unwrap(),
+                    other => panic!("unexpected command {other}"),
                 }
             }
         });

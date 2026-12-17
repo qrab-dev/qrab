@@ -276,6 +276,8 @@ async fn grow(qmp: &Qmp, resize: &mut Resize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pod::mock;
+    use qapi::{HotpluggableCpu, QapiCommand};
 
     const ONE: GuestSize = GuestSize {
         cpus: 1,
@@ -416,35 +418,41 @@ mod tests {
         assert_eq!(retry_delay_ms(u32::MAX), RETRY_MAX_MS);
     }
 
+    /// One CPU slot as QEMU lists it; a `present` one carries a QOM path.
+    fn slot(core: i64, present: bool) -> HotpluggableCpu {
+        let mut props = CpuInstanceProperties::default();
+        props.core_id = Some(core);
+        props.thread_id = Some(0);
+        props.node_id = Some(0);
+        props.socket_id = Some(0);
+        let mut slot = HotpluggableCpu::new(props, "max-x86_64-cpu".into(), 1);
+        slot.qom_path = present.then(|| format!("/machine/peripheral/cpu{core}"));
+        slot
+    }
+
     #[tokio::test]
     async fn failing_device_add_backs_off_and_reports_the_last_error() {
-        use qapi_protocol::server::QmpSession;
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
         let socket = dir.path().join("qmp.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(async move {
-            let mut session = QmpSession::accept(&listener).await.unwrap();
-            session.send_greeting(11, 1, 3).await.unwrap();
-            session.negotiate().await.unwrap();
+            let mut session = mock::qemu(&listener, mock::RELEASE).await;
             let mut device_adds = 0;
             while let Ok((name, _)) = session.recv_command().await {
                 match name.as_str() {
-                    "query-hotpluggable-cpus" => session
-                        .send_return(serde_json::json!([
-                            {"props":{"core-id":1},"vcpus-count":1,"type":"max-x86_64-cpu"},
-                            {"props":{"core-id":0},"vcpus-count":1,"type":"max-x86_64-cpu","qom-path":"/machine/unattached/device[0]"}
-                        ]))
+                    QueryHotpluggableCpus::NAME => session
+                        .send_reply::<QueryHotpluggableCpus>(&vec![slot(1, false), slot(0, true)])
                         .await
                         .unwrap(),
-                    "device_add" => {
+                    DeviceAdd::NAME => {
                         device_adds += 1;
                         session
                             .send_error("GenericError", "CPU hot-add refused")
                             .await
                             .unwrap()
                     }
-                    _ => session.send_return(serde_json::json!({})).await.unwrap(),
+                    other => panic!("unexpected command {other}"),
                 }
             }
             device_adds
@@ -483,7 +491,6 @@ mod tests {
 
     #[tokio::test]
     async fn virtio_mem_never_rounds_past_any_logical_memory_bound() {
-        use qapi_protocol::server::QmpSession;
         use std::sync::{Arc, Mutex};
         for boot in [512, 513] {
             let dir = tempfile::tempdir().unwrap();
@@ -495,22 +502,20 @@ mod tests {
             let requests = Arc::new(Mutex::new(Vec::new()));
             let seen = requests.clone();
             let server = tokio::spawn(async move {
-                let mut session = QmpSession::accept(&listener).await.unwrap();
-                session.send_greeting(11, 1, 3).await.unwrap();
-                session.negotiate().await.unwrap();
+                let mut session = mock::qemu(&listener, mock::RELEASE).await;
                 let mut requested = 0;
                 while let Ok((name, args)) = session.recv_command().await {
-                    let reply = match name.as_str() {
-                        "qom-set" => {
+                    match name.as_str() {
+                        QomSet::NAME => {
                             assert_eq!(args["property"], "requested-size");
                             requested = args["value"].as_u64().unwrap();
                             seen.lock().unwrap().push(requested);
-                            serde_json::json!({})
+                            session.send_reply::<QomSet>(&()).await
                         }
-                        "qom-get" => serde_json::json!(requested),
+                        QomGet::NAME => session.send_reply::<QomGet>(&requested.into()).await,
                         other => panic!("unexpected command {other}"),
-                    };
-                    session.send_return(reply).await.unwrap();
+                    }
+                    .unwrap();
                 }
             });
             let (qmp, _events) = Qmp::new(&socket).await.unwrap();
@@ -565,36 +570,33 @@ mod tests {
 
     #[tokio::test]
     async fn hotplug_waits_for_applied_cgroup_limits_then_adds_vcpus_and_memory() {
-        use qapi_protocol::server::QmpSession;
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
         let socket = dir.path().join("qmp.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let server = tokio::spawn(async move {
-            let mut session = QmpSession::accept(&listener).await.unwrap();
-            session.send_greeting(11, 1, 3).await.unwrap();
-            session.negotiate().await.unwrap();
+            let mut session = mock::qemu(&listener, mock::RELEASE).await;
             let mut seen = Vec::new();
             let mut present = vec![0];
             while let Ok((name, arguments)) = session.recv_command().await {
-                let reply = match name.as_str() {
-                    // QEMU lists slots in descending order; present ones carry a QOM path.
-                    "query-hotpluggable-cpus" => (0..4).rev().map(|core: i64| {
-                        let mut value = serde_json::json!({"props":{"core-id":core,"thread-id":0,"node-id":0,"socket-id":0},"vcpus-count":1,"type":"max-x86_64-cpu"});
-                        if present.contains(&core) {
-                            value["qom-path"] = format!("/machine/peripheral/cpu{core}").into();
-                        }
-                        value
-                    }).collect(),
-                    "device_add" => {
-                        present.push(arguments["core-id"].as_i64().unwrap());
-                        serde_json::json!({})
+                match name.as_str() {
+                    QueryHotpluggableCpus::NAME => {
+                        // QEMU lists slots in descending order.
+                        let slots = (0..4).rev().map(|core| slot(core, present.contains(&core)));
+                        session
+                            .send_reply::<QueryHotpluggableCpus>(&slots.collect())
+                            .await
                     }
-                    "qom-get" => serde_json::json!(512u64 << 20),
-                    _ => serde_json::json!({}),
-                };
+                    DeviceAdd::NAME => {
+                        present.push(arguments["core-id"].as_i64().unwrap());
+                        session.send_reply::<DeviceAdd>(&()).await
+                    }
+                    QomGet::NAME => session.send_reply::<QomGet>(&(512u64 << 20).into()).await,
+                    QomSet::NAME => session.send_reply::<QomSet>(&()).await,
+                    other => panic!("unexpected command {other}"),
+                }
+                .unwrap();
                 seen.push((name, arguments));
-                session.send_return(reply).await.unwrap();
             }
             seen
         });

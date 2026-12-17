@@ -61,9 +61,9 @@ reqwest = { version = "0.12", default-features = false }
 # The QAPI crates: the qrab-qapi* packages from crates.io, under their old
 # dependency names.
 qapi.package = "qrab-qapi"
-qapi.version = "0.2.1"
+qapi.version = "0.2.2"
 qapi-protocol.package = "qrab-qapi-protocol"
-qapi-protocol.version = "0.2.2"
+qapi-protocol.version = "0.2.3"
 # The workspace's own crates. They are not published, so they need no version.
 qrab-guest-agent = { path = "projects/qrab-guest-agent" }
 qrab-manager = { path = "projects/manager" }

@@ -262,28 +262,21 @@ mod tests {
     }
     #[tokio::test]
     async fn queries_are_fixed_and_flat_without_returning_the_qmp_graph() {
-        use qapi_protocol::server::QmpSession;
+        use crate::pod::mock::{self, qemu_answers};
         // QEMU 10.0 has no `flat`, so its query-block names none.
-        for (version, flat) in [((11, 1, 3), json!(true)), ((10, 0, 13), json!(null))] {
+        for (release, flat) in [(mock::RELEASE, Some(true)), ((10, 0, 13), None)] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("qmp.sock");
             let listener = tokio::net::UnixListener::bind(&path).unwrap();
             let server = tokio::spawn(async move {
-                let mut session = QmpSession::accept(&listener).await.unwrap();
-                let (major, minor, micro) = version;
-                session.send_greeting(major, minor, micro).await.unwrap();
-                session.negotiate().await.unwrap();
-                for wanted in ["query-cpus-fast", "query-block", "query-blockstats"] {
-                    let (name, args) = session.recv_command().await.unwrap();
-                    assert_eq!(name, wanted);
-                    if name == "query-block" {
-                        assert_eq!(args["flat"], flat);
-                    }
-                    if name == "query-blockstats" {
-                        assert_eq!(args["query-nodes"], false);
-                    }
-                    session.send_return(json!([])).await.unwrap();
-                }
+                let mut session = mock::qemu(&listener, release).await;
+                let mut blocks = QueryBlock::default();
+                blocks.flat = flat;
+                let mut stats = QueryBlockstats::default();
+                stats.query_nodes = Some(false);
+                qemu_answers(&mut session, &QueryCpusFast::default(), &vec![]).await;
+                qemu_answers(&mut session, &blocks, &vec![]).await;
+                qemu_answers(&mut session, &stats, &vec![]).await;
             });
             let (qmp, _events) = Qmp::new(&path).await.unwrap();
             let inventory = HardwareInventory::query(&qmp).await.unwrap();

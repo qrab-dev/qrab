@@ -124,6 +124,10 @@ fn sanitize(items: Vec<NetworkInterface>) -> Vec<NetworkInterface> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pod::mock::{agent_answers, greet};
+    use qapi::qga::{GuestIpAddress, GuestIpAddressType, GuestNetworkInterfaceStat};
+    use qapi_protocol::server::QgaSession;
+
     #[test]
     fn malformed_guest_inventory_cannot_leak_paths_or_unbounded_strings() {
         let valid = NetworkInterface {
@@ -174,17 +178,10 @@ mod tests {
     }
     #[tokio::test]
     async fn standard_qga_fallback_returns_guest_addresses_and_counters() {
-        use qapi_protocol::server::QgaSession;
-        use serde_json::json;
         let (host, guest) = tokio::net::UnixStream::pair().unwrap();
         let server = tokio::spawn(async move {
             let mut session = QgaSession::from_stream(guest);
-            session.handle_sync().await.unwrap();
-            assert_eq!(session.recv_command().await.unwrap().0, "guest-info");
-            session
-                .send_return(json!({"version":"11.1.3","supported_commands":[]}))
-                .await
-                .unwrap();
+            greet(&mut session, "11.1.3").await;
             assert_eq!(
                 session.recv_command().await.unwrap().0,
                 "qrab-network-get-interfaces"
@@ -193,19 +190,17 @@ mod tests {
                 .send_error("CommandNotFound", "standard QGA")
                 .await
                 .unwrap();
-            assert_eq!(
-                session.recv_command().await.unwrap().0,
-                "guest-network-get-interfaces"
-            );
-            session
-                .send_return(
-                    json!([{"name":"ens3","hardware-address":"02:AA:BB:CC:DD:EE",
-                "ip-addresses":[{"ip-address-type":"ipv4","ip-address":"192.0.2.8","prefix":24}],
-                "statistics":{"rx-bytes":123,"rx-packets":1,"rx-errs":0,"rx-dropped":0,
-                    "tx-bytes":456,"tx-packets":2,"tx-errs":0,"tx-dropped":0}}]),
-                )
-                .await
-                .unwrap();
+            let mut ens3 = QgaInterface::new("ens3".into());
+            ens3.hardware_address = Some("02:AA:BB:CC:DD:EE".into());
+            ens3.ip_addresses = Some(vec![GuestIpAddress::new(
+                "192.0.2.8".into(),
+                GuestIpAddressType::Ipv4,
+                24,
+            )]);
+            // Bytes, dropped, errors and packets, received and then sent.
+            ens3.statistics = Some(GuestNetworkInterfaceStat::new(123, 0, 0, 1, 456, 0, 0, 2));
+            let query = GuestNetworkGetInterfaces::default();
+            agent_answers(&mut session, &query, &vec![ens3]).await;
         });
         let mut qga = Qga::from_stream(host).await.unwrap();
         let snapshot = GuestNetworkSnapshot::query(&mut qga).await.unwrap();
@@ -224,23 +219,14 @@ mod tests {
     }
     #[tokio::test]
     async fn an_agent_older_than_the_extension_gets_only_standard_qga() {
-        use qapi_protocol::server::QgaSession;
-        use serde_json::json;
         let (host, guest) = tokio::net::UnixStream::pair().unwrap();
         let server = tokio::spawn(async move {
             let mut session = QgaSession::from_stream(guest);
-            session.handle_sync().await.unwrap();
-            assert_eq!(session.recv_command().await.unwrap().0, "guest-info");
-            session
-                .send_return(json!({"version":"10.2.0","supported_commands":[]}))
-                .await
-                .unwrap();
+            greet(&mut session, "10.2.0").await;
             // The extension is refused before it is sent.
-            assert_eq!(
-                session.recv_command().await.unwrap().0,
-                "guest-network-get-interfaces"
-            );
-            session.send_return(json!([{"name":"ens3"}])).await.unwrap();
+            let query = GuestNetworkGetInterfaces::default();
+            let ens3 = QgaInterface::new("ens3".into());
+            agent_answers(&mut session, &query, &vec![ens3]).await;
         });
         let mut qga = Qga::from_stream(host).await.unwrap();
         let snapshot = GuestNetworkSnapshot::query(&mut qga).await.unwrap();

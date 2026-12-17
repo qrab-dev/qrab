@@ -1053,7 +1053,7 @@ impl Request {
 mod tests {
     use super::*;
     use crate::pod::agent::AgentTimings;
-    use qapi_protocol::server::QmpSession;
+    use crate::pod::mock;
     use qrab_guest_agent::sys::{Mount, Platform, ShutdownMode};
     use std::{sync::Arc, time::Duration};
 
@@ -1093,9 +1093,7 @@ mod tests {
         let qmp_path = dir.path().join("qmp.sock");
         let qmp_listener = tokio::net::UnixListener::bind(&qmp_path).unwrap();
         let qmp_server = tokio::spawn(async move {
-            let mut session = QmpSession::accept(&qmp_listener).await.unwrap();
-            session.send_greeting(11, 1, 3).await.unwrap();
-            session.negotiate().await.unwrap();
+            let mut session = mock::qemu(&qmp_listener, mock::RELEASE).await;
             let _ = session.recv_command().await;
         });
         let (qmp, _events) = Qmp::new(&qmp_path).await.unwrap();
@@ -1196,14 +1194,19 @@ mod tests {
     }
     #[tokio::test]
     async fn concurrent_guest_reads_share_one_call_that_ends_with_its_last_caller() {
+        use qapi::{
+            QapiCommand,
+            qga::{
+                GuestFsfreezeStatus,
+                commands::{GuestFsfreezeStatusCommand, GuestPing},
+            },
+        };
         use qapi_protocol::server::QgaSession;
         let dir = tempfile::tempdir().unwrap();
         let qmp_path = dir.path().join("qmp.sock");
         let qmp_listener = tokio::net::UnixListener::bind(&qmp_path).unwrap();
         let qmp_server = tokio::spawn(async move {
-            let mut session = QmpSession::accept(&qmp_listener).await.unwrap();
-            session.send_greeting(11, 1, 3).await.unwrap();
-            session.negotiate().await.unwrap();
+            let mut session = mock::qemu(&qmp_listener, mock::RELEASE).await;
             let _ = session.recv_command().await;
         });
         let (qmp, _events) = Qmp::new(&qmp_path).await.unwrap();
@@ -1215,20 +1218,21 @@ mod tests {
             let seen = seen.clone();
             async move {
                 let mut session = QgaSession::accept(&qga_listener).await.unwrap();
-                session.handle_sync().await.unwrap();
-                assert_eq!(session.recv_command().await.unwrap().0, "guest-info");
-                session
-                    .send_return(serde_json::json!({"version":"11.1.3","supported_commands":[]}))
-                    .await
-                    .unwrap();
+                mock::greet(&mut session, "11.1.3").await;
                 while let Ok((name, _)) = session.recv_command().await {
-                    let reply = match name.as_str() {
-                        "guest-fsfreeze-status" => serde_json::json!("thawed"),
-                        _ => serde_json::json!({}),
-                    };
-                    seen.lock().unwrap().push(name);
+                    seen.lock().unwrap().push(name.clone());
                     tokio::time::sleep(Duration::from_millis(300)).await;
-                    session.send_return(reply).await.unwrap();
+                    match name.as_str() {
+                        GuestFsfreezeStatusCommand::NAME => {
+                            let thawed = GuestFsfreezeStatus::Thawed;
+                            session
+                                .send_reply::<GuestFsfreezeStatusCommand>(&thawed)
+                                .await
+                        }
+                        GuestPing::NAME => session.send_reply::<GuestPing>(&()).await,
+                        other => panic!("unexpected command {other}"),
+                    }
+                    .unwrap();
                 }
             }
         });
@@ -1312,16 +1316,11 @@ mod tests {
         let path = dir.path().join("qmp.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let server = tokio::spawn(async move {
-            let mut session = QmpSession::accept(&listener).await.unwrap();
-            session.send_greeting(11, 1, 3).await.unwrap();
-            session.negotiate().await.unwrap();
+            let mut session = mock::qemu(&listener, mock::RELEASE).await;
             let mut seen = Vec::new();
-            while let Ok(request) = session.recv_command_full().await {
-                seen.push(request.name.clone());
-                session
-                    .send_return_with_id(serde_json::json!({}), request.id)
-                    .await
-                    .unwrap();
+            while let Ok((name, _)) = session.recv_command().await {
+                seen.push(name);
+                session.send_reply::<Quit>(&()).await.unwrap();
             }
             seen
         });

@@ -3,8 +3,11 @@
 //! manages; no network retrieval, arbitrary host paths or credential-bearing
 //! URLs exist.
 use crate::{Error, Result};
-use qapi::BlockdevChangeReadOnlyMode;
-use qapi::commands::{BlockdevAdd, BlockdevChangeMedium, BlockdevDel, DeviceAdd, Eject};
+use qapi::{
+    BlockdevChangeReadOnlyMode, BlockdevDriver, BlockdevOptions, BlockdevOptionsBranch,
+    BlockdevOptionsFile, BlockdevOptionsRaw, BlockdevRef,
+    commands::{BlockdevAdd, BlockdevChangeMedium, BlockdevDel, DeviceAdd, Eject},
+};
 use qapi_protocol::Qmp;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -182,17 +185,24 @@ pub(super) async fn execute(
             } else {
                 // A QMP-only deployment can attempt to add the device. If its
                 // bus cannot hotplug, fail honestly and release the new backend.
-                let block: BlockdevAdd = serde_json::from_value(serde_json::json!({
-                    "driver":"raw","node-name":MEDIA_NODE,"read-only":true,
-                    "file":{"driver":"file","filename":path,"read-only":true}
-                }))?;
+                let image = BlockdevOptionsFile::new(path.to_string_lossy().into_owned());
+                let mut file = BlockdevOptions::default();
+                file.driver = Some(BlockdevDriver::File);
+                file.read_only = Some(true);
+                file.u = Some(Box::new(BlockdevOptionsBranch::File(image)));
+                let file = Box::new(BlockdevRef::Definition(file));
+                let mut block = BlockdevAdd::default();
+                block.driver = Some(BlockdevDriver::Raw);
+                block.node_name = Some(MEDIA_NODE.into());
+                block.read_only = Some(true);
+                block.u = Some(BlockdevOptionsBranch::Raw(BlockdevOptionsRaw::new(file)));
                 qmp.execute(&block).await?;
                 let mut add = DeviceAdd::new("ide-cd".into());
                 add.id = Some(MEDIA_DEVICE.into());
                 add.bus = Some("ide.0".into());
                 add.arguments = Some(serde_json::Map::from_iter([(
                     "drive".into(),
-                    serde_json::json!(MEDIA_NODE),
+                    MEDIA_NODE.into(),
                 )]));
                 let result = qmp.execute(&add).await;
                 if let Err(error) = result {
@@ -259,6 +269,42 @@ async fn status(qmp: &Qmp, policy: &MediaPolicy) -> Result<MediaStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pod::mock::{self, qemu_answers};
+    use qapi::{
+        BlockDeviceInfo, BlockInfo, BlockdevCacheInfo, BlockdevDetectZeroesOptions, ImageInfo,
+        QapiCommand, commands::QueryBlock,
+    };
+
+    /// The configured CD drive, with `image` of three bytes in it if any.
+    #[allow(deprecated)] // The generated slots of earlier releases stay empty.
+    fn cd(image: Option<&str>) -> Vec<BlockInfo> {
+        let mut drive = BlockInfo::new(String::new(), false, true, "unknown".into());
+        drive.qdev = Some(format!("/machine/peripheral/{MEDIA_DEVICE}"));
+        drive.inserted = image.map(|image| {
+            let mut medium = BlockDeviceInfo::new("raw".into(), false, image.into(), true);
+            medium.node_name = Some(MEDIA_NODE.into());
+            medium.active = Some(true);
+            medium.backing_file_depth = Some(0);
+            medium.children = Some(vec![]);
+            medium.detect_zeroes = Some(BlockdevDetectZeroesOptions::Off);
+            medium.cache = Some(BlockdevCacheInfo::new(false, false, true));
+            medium.image = Some(ImageInfo::new(image.into(), "raw".into(), 3));
+            for limit in [
+                &mut medium.bps,
+                &mut medium.bps_rd,
+                &mut medium.bps_wr,
+                &mut medium.iops,
+                &mut medium.iops_rd,
+                &mut medium.iops_wr,
+                &mut medium.write_threshold,
+            ] {
+                *limit = Some(0);
+            }
+            medium
+        });
+        vec![drive]
+    }
+
     #[test]
     fn boot_policy_does_not_accept_a_namesake_under_a_different_root() {
         let dir = tempfile::tempdir().unwrap();
@@ -304,60 +350,33 @@ mod tests {
         assert!(policy.image_path("large.iso").is_err());
     }
     #[tokio::test]
+    #[allow(deprecated)]
     async fn existing_cd_insert_and_eject_are_verified_read_only_nonforce_operations() {
-        use qapi_protocol::server::QmpSession;
-        use serde_json::json;
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("rescue.iso"), [1, 2, 3]).unwrap();
         let policy = MediaPolicy::new(dir.path().to_owned(), 1024).unwrap();
         let path = dir.path().join("qmp.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        let image = dir.path().join("rescue.iso");
+        let image = dir.path().join("rescue.iso").to_str().unwrap().to_owned();
         let server = tokio::spawn(async move {
-            let mut session = QmpSession::accept(&listener).await.unwrap();
-            session.send_greeting(11, 1, 3).await.unwrap();
-            session.negotiate().await.unwrap();
-            let mut inserted = false;
-            for expected in [
-                "query-block",
-                "blockdev-change-medium",
-                "query-block",
-                "query-block",
-                "eject",
-                "query-block",
-            ] {
-                let (name, args) = session.recv_command().await.unwrap();
-                assert_eq!(name, expected);
-                match name.as_str() {
-                    "query-block" => {
-                        let mut block = json!({"device":"", "qdev":format!("/machine/peripheral/{MEDIA_DEVICE}"),
-                            "type":"unknown","removable":true,"locked":false});
-                        if inserted {
-                            block["inserted"] = json!({"drv":"raw","file":image,"ro":true,"encrypted":false,
-                            "node-name":MEDIA_NODE,"active":true,"backing_file_depth":0,"children":[],
-                            "detect_zeroes":"off","bps":0,"bps_rd":0,"bps_wr":0,
-                            "iops":0,"iops_rd":0,"iops_wr":0,"write_threshold":0,
-                            "cache":{"direct":false,"no-flush":false,"writeback":true},
-                            "image":{"filename":image,"format":"raw","virtual-size":3}});
-                        }
-                        session.send_return(json!([block])).await.unwrap();
-                    }
-                    "blockdev-change-medium" => {
-                        assert_eq!(args["filename"], image.to_str().unwrap());
-                        assert_eq!(args["format"], "raw");
-                        assert_eq!(args["read-only-mode"], "read-only");
-                        assert_eq!(args["force"], false);
-                        inserted = true;
-                        session.send_return(json!({})).await.unwrap();
-                    }
-                    "eject" => {
-                        assert_eq!(args["force"], false);
-                        inserted = false;
-                        session.send_return(json!({})).await.unwrap();
-                    }
-                    _ => unreachable!(),
-                }
-            }
+            let mut session = mock::qemu(&listener, mock::RELEASE).await;
+            let mut query = QueryBlock::default();
+            query.flat = Some(true);
+            let mut change = BlockdevChangeMedium::new(image.clone());
+            change.id = Some(MEDIA_DEVICE.into());
+            change.format = Some("raw".into());
+            change.force = Some(false);
+            change.read_only_mode = Some(BlockdevChangeReadOnlyMode::ReadOnly);
+            let mut eject = Eject::default();
+            eject.id = Some(MEDIA_DEVICE.into());
+            eject.force = Some(false);
+            let (empty, loaded) = (cd(None), cd(Some(&image)));
+            qemu_answers(&mut session, &query, &empty).await;
+            qemu_answers(&mut session, &change, &()).await;
+            qemu_answers(&mut session, &query, &loaded).await;
+            qemu_answers(&mut session, &query, &loaded).await;
+            qemu_answers(&mut session, &eject, &()).await;
+            qemu_answers(&mut session, &query, &empty).await;
         });
         let (qmp, _) = Qmp::new(&path).await.unwrap();
         let inserted = execute(
@@ -385,38 +404,39 @@ mod tests {
 
     #[tokio::test]
     async fn failed_device_hotplug_releases_the_new_block_backend() {
-        use qapi_protocol::server::QmpSession;
-        use serde_json::json;
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("rescue.iso"), [1]).unwrap();
+        let image = dir.path().join("rescue.iso");
+        std::fs::write(&image, [1]).unwrap();
         let policy = MediaPolicy::new(dir.path().to_owned(), 1024).unwrap();
         let path = dir.path().join("qmp.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let server = tokio::spawn(async move {
-            let mut session = QmpSession::accept(&listener).await.unwrap();
-            session.send_greeting(11, 1, 3).await.unwrap();
-            session.negotiate().await.unwrap();
-            for expected in ["query-block", "blockdev-add", "device_add", "blockdev-del"] {
-                let (name, args) = session.recv_command().await.unwrap();
-                assert_eq!(name, expected);
-                match name.as_str() {
-                    "query-block" => session.send_return(json!([])).await.unwrap(),
-                    "blockdev-add" => {
-                        assert_eq!(args["read-only"], true);
-                        assert_eq!(args["file"]["read-only"], true);
-                        session.send_return(json!({})).await.unwrap();
-                    }
-                    "device_add" => session
-                        .send_error("GenericError", "bus does not support hotplug")
-                        .await
-                        .unwrap(),
-                    "blockdev-del" => {
-                        assert_eq!(args["node-name"], MEDIA_NODE);
-                        session.send_return(json!({})).await.unwrap();
-                    }
-                    _ => unreachable!(),
-                }
-            }
+            let mut session = mock::qemu(&listener, mock::RELEASE).await;
+            let mut query = QueryBlock::default();
+            query.flat = Some(true);
+            qemu_answers(&mut session, &query, &vec![]).await;
+            let (_, args) = session.recv_command().await.unwrap();
+            assert_eq!(
+                args,
+                serde_json::json!({
+                    "driver":"raw","node-name":MEDIA_NODE,"read-only":true,
+                    "file":{"driver":"file","filename":image,"read-only":true}
+                })
+            );
+            session.send_reply::<BlockdevAdd>(&()).await.unwrap();
+            let (name, args) = session.recv_command().await.unwrap();
+            assert_eq!(name, DeviceAdd::NAME);
+            assert_eq!(
+                args,
+                serde_json::json!({
+                    "driver":"ide-cd","id":MEDIA_DEVICE,"bus":"ide.0","drive":MEDIA_NODE
+                })
+            );
+            session
+                .send_error("GenericError", "bus does not support hotplug")
+                .await
+                .unwrap();
+            qemu_answers(&mut session, &BlockdevDel::new(MEDIA_NODE.into()), &()).await;
         });
         let (qmp, _) = Qmp::new(&path).await.unwrap();
         assert!(
@@ -430,6 +450,7 @@ mod tests {
             .await
             .is_err()
         );
+        qmp.shutdown().await;
         server.await.unwrap();
     }
 }

@@ -7,9 +7,12 @@
 //! names another Pod or network namespace) is re-plugged with fresh queues.
 use super::{Config, config::Nic, hotplug::retry_delay_ms};
 use crate::{Error, Result};
+use qapi::{
+    NetClientDriver, NetdevBranch, NetdevTapOptions,
+    commands::{Closefd, DeviceAdd, DeviceDel, NetdevAdd, NetdevDel, QomList},
+};
 use qapi_protocol::Qmp;
-use serde::de::IgnoredAny;
-use serde_json::{Value, json};
+use serde_json::{Map, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
@@ -261,7 +264,10 @@ async fn attach(config: &Config, qmp: &Qmp, nic: &Nic, slot: u8) -> Result<Optio
     let result = async {
         let mut taps = Vec::new();
         let mut vhosts = Vec::new();
-        for (kind, list, fds) in [("t", &mut taps, grant.taps), ("v", &mut vhosts, grant.vhosts)] {
+        for (kind, list, fds) in [
+            ("t", &mut taps, grant.taps),
+            ("v", &mut vhosts, grant.vhosts),
+        ] {
             for (q, fd) in fds.into_iter().enumerate() {
                 let name = format!("{qemu_id}-{kind}{q}");
                 qmp.getfd(&name, fd).await.map_err(Error::Protocol)?;
@@ -269,21 +275,30 @@ async fn attach(config: &Config, qmp: &Qmp, nic: &Nic, slot: u8) -> Result<Optio
                 list.push(name);
             }
         }
-        qmp.execute_raw::<IgnoredAny>("netdev_add", json!({
-            "type":"tap","id":qemu_id,"fds":taps.join(":"),"vhost":true,"vhostfds":vhosts.join(":")}))
-            .await
-            .map_err(Error::Protocol)?;
+        let mut tap = NetdevTapOptions::default();
+        tap.fds = Some(taps.join(":"));
+        tap.vhost = Some(true);
+        tap.vhostfds = Some(vhosts.join(":"));
+        let mut netdev = NetdevAdd::new(qemu_id.clone());
+        netdev.r#type = Some(NetClientDriver::Tap);
+        netdev.u = Some(NetdevBranch::Tap(tap));
+        qmp.execute(&netdev).await.map_err(Error::Protocol)?;
         taken = true;
-        let mut device = json!({"driver":"virtio-net-pci","id":qemu_id,"netdev":qemu_id,
-            "mac":nic.mac,"romfile":"","bus":Nic::port(slot)});
+        let mut device = DeviceAdd::new("virtio-net-pci".into());
+        device.id = Some(qemu_id.clone());
+        device.bus = Some(Nic::port(slot));
+        // The schema leaves a device's own properties open.
+        let mut properties = Map::from_iter([
+            ("netdev".into(), qemu_id.clone().into()),
+            ("mac".into(), nic.mac.clone().into()),
+            ("romfile".into(), "".into()),
+        ]);
         if taps.len() > 1 {
-            device["mq"] = json!(true);
-            device["vectors"] = json!(2 * taps.len() + 2);
+            properties.insert("mq".into(), true.into());
+            properties.insert("vectors".into(), (2 * taps.len() + 2).into());
         }
-        if let Err(error) = qmp
-            .execute_raw::<IgnoredAny>("device_add", device)
-            .await
-        {
+        device.arguments = Some(properties);
+        if let Err(error) = qmp.execute(&device).await {
             let _ = netdev_del(qmp, &qemu_id).await;
             return Err(Error::Protocol(error));
         }
@@ -294,30 +309,23 @@ async fn attach(config: &Config, qmp: &Qmp, nic: &Nic, slot: u8) -> Result<Optio
     // names a failed one left behind.
     if !taken {
         for name in names {
-            let _ = qmp
-                .execute_raw::<IgnoredAny>("closefd", json!({"fdname":name}))
-                .await;
+            let _ = qmp.execute(&Closefd::new(name)).await;
         }
     }
     result.map(|()| anchor)
 }
 
 async fn device_present(qmp: &Qmp, id: &str) -> Result<bool> {
-    let list = qmp
-        .execute_raw::<Value>("qom-list", json!({"path":"/machine/peripheral"}))
+    let devices = qmp
+        .execute(&QomList::new("/machine/peripheral".into()))
         .await
         .map_err(Error::Protocol)?;
-    Ok(list
-        .as_array()
-        .is_some_and(|items| items.iter().any(|item| item["name"] == id)))
+    Ok(devices.iter().any(|device| device.name == id))
 }
 
 async fn device_del(qmp: &Qmp, id: &str) -> Result<()> {
-    match qmp
-        .execute_raw::<IgnoredAny>("device_del", json!({"id":id}))
-        .await
-    {
-        Ok(_) => Ok(()),
+    match qmp.execute(&DeviceDel::new(id.into())).await {
+        Ok(()) => Ok(()),
         // A second request while the unplug is pending, or already gone.
         Err(qapi_protocol::Error::Remote(error))
             if error.class == "DeviceNotFound" || error.desc.contains("process of unplug") =>
@@ -329,11 +337,8 @@ async fn device_del(qmp: &Qmp, id: &str) -> Result<()> {
 }
 
 async fn netdev_del(qmp: &Qmp, id: &str) -> Result<()> {
-    match qmp
-        .execute_raw::<IgnoredAny>("netdev_del", json!({"id":id}))
-        .await
-    {
-        Ok(_) => Ok(()),
+    match qmp.execute(&NetdevDel::new(id.into())).await {
+        Ok(()) => Ok(()),
         Err(qapi_protocol::Error::Remote(error))
             if error.class == "DeviceNotFound" || error.desc.contains("not found") =>
         {
@@ -346,7 +351,8 @@ async fn netdev_del(qmp: &Qmp, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qapi_protocol::server::QmpSession;
+    use crate::pod::mock;
+    use qapi::{ObjectPropertyInfo, QapiCommand, commands::Getfd};
     use serde_json::Value;
     use std::{
         os::unix::net::UnixListener,
@@ -400,38 +406,54 @@ mod tests {
     /// QEMU's side: records every command, keeps `/machine/peripheral`, and
     /// lets the guest release an unplugged device at its next `qom-list`.
     fn fake_qmp(socket: &Path, log: Arc<Mutex<Vec<(String, Value)>>>) {
+        fake_qmp_refusing(socket, log, Arc::default());
+    }
+
+    /// Commands and the error class and text that each is refused with.
+    type Refusals = Arc<Mutex<BTreeMap<&'static str, (&'static str, &'static str)>>>;
+
+    /// [`fake_qmp`], except that a refused command gets its error and no
+    /// effect.
+    fn fake_qmp_refusing(socket: &Path, log: Arc<Mutex<Vec<(String, Value)>>>, refusals: Refusals) {
         let listener = tokio::net::UnixListener::bind(socket).unwrap();
         tokio::spawn(async move {
-            let mut session = QmpSession::accept(&listener).await.unwrap();
-            session.send_greeting(11, 1, 3).await.unwrap();
-            session.negotiate().await.unwrap();
+            let mut session = mock::qemu(&listener, mock::RELEASE).await;
             let mut devices: BTreeSet<String> = ["nic-lan".to_owned()].into();
             let mut unplugging = BTreeSet::new();
             while let Ok((name, args)) = session.recv_command().await {
                 log.lock().unwrap().push((name.clone(), args.clone()));
-                let reply = match name.as_str() {
-                    "device_add" => {
+                let refusal = refusals.lock().unwrap().get(name.as_str()).copied();
+                if let Some((class, desc)) = refusal {
+                    session.send_error(class, desc).await.unwrap();
+                    continue;
+                }
+                match name.as_str() {
+                    DeviceAdd::NAME => {
                         devices.insert(args["id"].as_str().unwrap().to_owned());
-                        json!({})
+                        session.send_reply::<DeviceAdd>(&()).await
                     }
-                    "device_del" => {
+                    DeviceDel::NAME => {
                         unplugging.insert(args["id"].as_str().unwrap().to_owned());
-                        json!({})
+                        session.send_reply::<DeviceDel>(&()).await
                     }
-                    "qom-list" => {
+                    QomList::NAME => {
                         for id in std::mem::take(&mut unplugging) {
                             devices.remove(&id);
                         }
-                        json!(
-                            devices
-                                .iter()
-                                .map(|d| json!({"name":d,"type":"child<virtio-net-pci>"}))
-                                .collect::<Vec<_>>()
-                        )
+                        let kind = "child<virtio-net-pci>";
+                        let listed = devices
+                            .iter()
+                            .map(|id| ObjectPropertyInfo::new(id.clone(), kind.into()))
+                            .collect();
+                        session.send_reply::<QomList>(&listed).await
                     }
-                    _ => json!({}),
-                };
-                session.send_return(reply).await.unwrap();
+                    Getfd::NAME => session.send_reply::<Getfd>(&()).await,
+                    Closefd::NAME => session.send_reply::<Closefd>(&()).await,
+                    NetdevAdd::NAME => session.send_reply::<NetdevAdd>(&()).await,
+                    NetdevDel::NAME => session.send_reply::<NetdevDel>(&()).await,
+                    other => panic!("unexpected command {other}"),
+                }
+                .unwrap();
             }
         });
     }
@@ -562,6 +584,19 @@ mod tests {
         write_config(&path, dir.path(), json!([lan, wan]));
         reconcile(&config, &qmp, &mut nics).await;
         assert_eq!(nics.detail, None);
+        // What QEMU gets, in full.
+        let sent: Vec<_> = log.lock().unwrap()[2..]
+            .iter()
+            .map(|(_, args)| args.clone())
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                json!({"type":"tap","id":"nic-wan","fds":"nic-wan-t0","vhost":true,"vhostfds":"nic-wan-v0"}),
+                json!({"driver":"virtio-net-pci","id":"nic-wan","netdev":"nic-wan",
+                    "mac":"02:00:00:00:00:03","romfile":"","bus":"nicport1"}),
+            ]
+        );
         assert_eq!(
             names(&log),
             [
@@ -631,6 +666,118 @@ mod tests {
         );
         assert_eq!(nics.attached["lan"].anchor.as_deref(), Some("anchor-2@1:9"));
         assert!(!changing(&nics));
+        qmp.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_nic_leaves_no_descriptor_and_no_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("kernel"), []).unwrap();
+        let path = dir.path().join("vm.json");
+        write_config(
+            &path,
+            dir.path(),
+            json!([{"id":"lan","mac":"02:00:00:00:00:01"}]),
+        );
+        let mut config = Config::read(&path).unwrap();
+        config.cpus = 2;
+        fake_node_agent(&config.node_agent_socket, Arc::default());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let refusals = Refusals::default();
+        let socket = dir.path().join("qmp.sock");
+        fake_qmp_refusing(&socket, log.clone(), refusals.clone());
+        let (qmp, _events) = Qmp::new(&socket).await.unwrap();
+        let mut nics = Nics::default();
+        let granted = [
+            "getfd nic-lan-t0",
+            "getfd nic-lan-t1",
+            "getfd nic-lan-v0",
+            "getfd nic-lan-v1",
+            "netdev_add nic-lan fds=nic-lan-t0:nic-lan-t1 vhostfds=nic-lan-v0:nic-lan-v1",
+        ];
+        let plugged = "device_add nic-lan bus=nicport0 mac=02:00:00:00:00:01";
+
+        // QEMU keeps the named descriptors of a netdev it refuses.
+        *refusals.lock().unwrap() = [("netdev_add", ("GenericError", "no"))].into();
+        reconcile(&config, &qmp, &mut nics).await;
+        assert!(nics.detail.take().is_some() && nics.attached.is_empty());
+        let closed = [
+            "closefd nic-lan-t0",
+            "closefd nic-lan-t1",
+            "closefd nic-lan-v0",
+            "closefd nic-lan-v1",
+        ];
+        assert_eq!(names(&log), [&granted[..], &closed].concat());
+
+        // A backend without its device would keep the tap's queues.
+        *refusals.lock().unwrap() = [("device_add", ("GenericError", "no"))].into();
+        nics.retry_at = None;
+        reconcile(&config, &qmp, &mut nics).await;
+        assert!(nics.detail.take().is_some() && nics.attached.is_empty());
+        assert_eq!(
+            names(&log),
+            [&granted[..], &[plugged, "netdev_del nic-lan"]].concat()
+        );
+
+        // Accepted: two queues and their interrupt vectors.
+        refusals.lock().unwrap().clear();
+        nics.retry_at = None;
+        reconcile(&config, &qmp, &mut nics).await;
+        assert_eq!(nics.detail, None);
+        let (_, device) = log.lock().unwrap().last().unwrap().clone();
+        assert_eq!(
+            device,
+            json!({"driver":"virtio-net-pci","id":"nic-lan","netdev":"nic-lan","bus":"nicport0",
+                "mac":"02:00:00:00:00:01","romfile":"","mq":true,"vectors":6})
+        );
+        assert_eq!(names(&log), [&granted[..], &[plugged]].concat());
+        qmp.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_nic_keeps_its_backend_until_the_guest_releases_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("kernel"), []).unwrap();
+        let path = dir.path().join("vm.json");
+        let lan = json!({"id":"lan","mac":"02:00:00:00:00:01"});
+        write_config(&path, dir.path(), json!([lan]));
+        let config = Config::read(&path).unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let refusals = Refusals::default();
+        let socket = dir.path().join("qmp.sock");
+        fake_qmp_refusing(&socket, log.clone(), refusals.clone());
+        let (qmp, _events) = Qmp::new(&socket).await.unwrap();
+        let mut nics = Nics::booted(&config, &BTreeMap::new());
+        write_config(&path, dir.path(), json!([]));
+
+        // The guest sits on an earlier request, so the device stays.
+        let pending = "Device nic-lan is already in the process of unplug";
+        *refusals.lock().unwrap() = [("device_del", ("GenericError", pending))].into();
+        for _ in 0..3 {
+            reconcile(&config, &qmp, &mut nics).await;
+        }
+        assert_eq!(nics.detail, None);
+        assert!(changing(&nics) && nics.attached.contains_key("lan"));
+        assert_eq!(names(&log), ["device_del nic-lan", "qom-list", "qom-list"]);
+
+        // Asked again, it lets go. A backend that is gone by then is no error.
+        *refusals.lock().unwrap() =
+            [("netdev_del", ("GenericError", "Device 'nic-lan' not found"))].into();
+        nics.removing
+            .insert("lan".into(), Instant::now() - 2 * UNPLUG_PATIENCE);
+        reconcile(&config, &qmp, &mut nics).await;
+        reconcile(&config, &qmp, &mut nics).await;
+        assert_eq!(nics.detail, None);
+        assert!(!changing(&nics) && nics.attached.is_empty());
+        assert_eq!(
+            names(&log),
+            [
+                "qom-list",
+                "device_del nic-lan",
+                "qom-list",
+                "netdev_del nic-lan"
+            ]
+        );
         qmp.shutdown().await;
     }
 

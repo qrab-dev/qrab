@@ -15,6 +15,8 @@ mod inventory;
 mod iscsi;
 mod media;
 mod metrics;
+#[cfg(test)]
+mod mock;
 mod network;
 #[cfg(feature = "node-agent")]
 mod nics;

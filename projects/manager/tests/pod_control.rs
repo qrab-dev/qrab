@@ -5,7 +5,19 @@ use manager::pod::{
     self, Action, Config, Deployment, DiskView,
     socket::{self, Client, FollowFrame},
 };
-use qapi_protocol::server::{QgaSession, QmpSession};
+use qapi::{
+    BlockDeviceStats, BlockStats, CpuInfoFast, MemoryInfo, QapiCommand, RunState, StatusInfo,
+    SysEmuTarget,
+    commands::{
+        Cont, InjectNmi, QomGet, QueryBlock, QueryBlockstats, QueryCpusFast,
+        QueryMemorySizeSummary, QueryStatus, Quit, Stop, SystemPowerdown, SystemReset,
+    },
+    qga::{
+        GuestAgentInfo,
+        commands::{GuestInfo, GuestPing},
+    },
+};
+use qapi_protocol::server::{ParsedCommand, QgaSession, QmpSession, QmpWriter};
 use serde_json::{Value, json};
 use std::{
     os::unix::fs::PermissionsExt,
@@ -107,22 +119,8 @@ async fn mock_qemu_with(
                     }
                     tokio::time::sleep(Duration::from_millis(1500)).await;
                 }
-                let reply = match command.name.as_str() {
-                    "query-cpus-fast" => json!([{"cpu-index":0,"qom-path":"/machine/private-cpu","qom-type":"max-x86_64-cpu","target":"x86_64","thread-id":123}]),
-                    "query-memory-size-summary" => json!({"base-memory":1073741824,"plugged-memory":268435456}),
-                    "query-blockstats" => json!([{
-                        "device":"disk0","qdev":"/machine/private-storage",
-                        "stats":block_stats(json!({"rd_bytes":4096,"wr_bytes":8192,"rd_operations":2,"wr_operations":3,
-                            "flush_operations":1,"flush_total_time_ns":10,"rd_total_time_ns":20,"wr_total_time_ns":30,"wr_highest_offset":8192})),
-                        "parent":{"stats":block_stats(json!({"rd_bytes":99999,"wr_bytes":99999,"rd_operations":99,"wr_operations":99,
-                            "flush_operations":99,"flush_total_time_ns":10,"rd_total_time_ns":20,"wr_total_time_ns":30,"wr_highest_offset":99999}))}
-                    }]),
-                    "query-status" => json!({"running":running,"status":if running {"running"} else {"paused"}}),
-                    "qom-get" if command.arguments["path"] == "/machine" && command.arguments["property"] == "type" => json!("pc-q35-11.1-machine"),
-                    _ => json!({}),
-                };
-                writer.send_return_with_id(reply, command.id).await.unwrap();
-                if observe_status && command.name == "query-status" {
+                reply(&mut writer, &command, running).await;
+                if observe_status && command.name == QueryStatus::NAME {
                     writer.send_event("TEST_QUERY_STATUS_REPLY", json!({})).await.unwrap();
                 }
                 let event = match command.name.as_str() {
@@ -141,23 +139,97 @@ async fn mock_qemu_with(
     read.abort();
 }
 
-fn block_stats(counters: Value) -> Value {
-    let mut stats = json!({
-        "account_failed":true,"account_invalid":true,"timed_stats":[],
-        "failed_flush_operations":0,"failed_rd_operations":0,"failed_wr_operations":0,
-        "failed_unmap_operations":0,"failed_zone_append_operations":0,
-        "invalid_flush_operations":0,"invalid_rd_operations":0,"invalid_wr_operations":0,
-        "invalid_unmap_operations":0,"invalid_zone_append_operations":0,
-        "rd_bytes":0,"wr_bytes":0,"rd_operations":0,"wr_operations":0,
-        "flush_operations":0,"flush_total_time_ns":0,"rd_total_time_ns":0,"wr_total_time_ns":0,
-        "wr_highest_offset":0,"rd_merged":0,"wr_merged":0,
-        "unmap_bytes":0,"unmap_merged":0,"unmap_operations":0,"unmap_total_time_ns":0,
-        "zone_append_bytes":0,"zone_append_merged":0,"zone_append_operations":0,"zone_append_total_time_ns":0
-    });
-    stats
-        .as_object_mut()
-        .unwrap()
-        .extend(counters.as_object().unwrap().clone());
+/// Answer `command` as a QEMU whose guest is `running` would.
+async fn reply(writer: &mut QmpWriter, command: &ParsedCommand, running: bool) {
+    let id = command.id.clone();
+    match command.name.as_str() {
+        QueryCpusFast::NAME => {
+            let mut cpu = CpuInfoFast::new(0, "/machine/private-cpu".into(), 123);
+            cpu.qom_type = Some("max-x86_64-cpu".into());
+            cpu.target = Some(SysEmuTarget::X8664);
+            writer
+                .send_reply_with_id::<QueryCpusFast>(&vec![cpu], id)
+                .await
+        }
+        QueryMemorySizeSummary::NAME => {
+            let mut memory = MemoryInfo::new(1 << 30);
+            memory.plugged_memory = Some(256 << 20);
+            writer
+                .send_reply_with_id::<QueryMemorySizeSummary>(&memory, id)
+                .await
+        }
+        QueryBlockstats::NAME => {
+            // Flushes, reads and writes: the count and time of each, and the
+            // bytes and the highest offset.
+            let parent = BlockDeviceStats::new(99, 10, 99999, 99, 20, 99999, 99999, 99, 30);
+            let stats = BlockDeviceStats::new(1, 10, 4096, 2, 20, 8192, 8192, 3, 30);
+            let mut disk = BlockStats::new(complete(stats));
+            disk.device = Some("disk0".into());
+            disk.qdev = Some("/machine/private-storage".into());
+            disk.parent = Some(Box::new(BlockStats::new(complete(parent))));
+            writer
+                .send_reply_with_id::<QueryBlockstats>(&vec![disk], id)
+                .await
+        }
+        QueryStatus::NAME => {
+            let state = if running {
+                RunState::Running
+            } else {
+                RunState::Paused
+            };
+            let status = StatusInfo::new(running, state);
+            writer.send_reply_with_id::<QueryStatus>(&status, id).await
+        }
+        QomGet::NAME => {
+            assert_eq!(
+                command.arguments,
+                json!({"path":"/machine","property":"type"})
+            );
+            let machine = "pc-q35-11.1-machine".into();
+            writer.send_reply_with_id::<QomGet>(&machine, id).await
+        }
+        // No disk is attached.
+        QueryBlock::NAME => writer.send_reply_with_id::<QueryBlock>(&vec![], id).await,
+        Cont::NAME => writer.send_reply_with_id::<Cont>(&(), id).await,
+        Stop::NAME => writer.send_reply_with_id::<Stop>(&(), id).await,
+        SystemReset::NAME => writer.send_reply_with_id::<SystemReset>(&(), id).await,
+        SystemPowerdown::NAME => writer.send_reply_with_id::<SystemPowerdown>(&(), id).await,
+        InjectNmi::NAME => writer.send_reply_with_id::<InjectNmi>(&(), id).await,
+        Quit::NAME => writer.send_reply_with_id::<Quit>(&(), id).await,
+        other => panic!("unexpected command {other}"),
+    }
+    .unwrap();
+}
+
+/// `stats` with the counters that a current QEMU also reports, at zero.
+fn complete(mut stats: BlockDeviceStats) -> BlockDeviceStats {
+    stats.account_failed = Some(true);
+    stats.account_invalid = Some(true);
+    stats.timed_stats = Some(vec![]);
+    for counter in [
+        &mut stats.failed_flush_operations,
+        &mut stats.failed_rd_operations,
+        &mut stats.failed_unmap_operations,
+        &mut stats.failed_wr_operations,
+        &mut stats.failed_zone_append_operations,
+        &mut stats.invalid_flush_operations,
+        &mut stats.invalid_rd_operations,
+        &mut stats.invalid_unmap_operations,
+        &mut stats.invalid_wr_operations,
+        &mut stats.invalid_zone_append_operations,
+        &mut stats.rd_merged,
+        &mut stats.unmap_bytes,
+        &mut stats.unmap_merged,
+        &mut stats.unmap_operations,
+        &mut stats.unmap_total_time_ns,
+        &mut stats.wr_merged,
+        &mut stats.zone_append_bytes,
+        &mut stats.zone_append_merged,
+        &mut stats.zone_append_operations,
+        &mut stats.zone_append_total_time_ns,
+    ] {
+        *counter = Some(0);
+    }
     stats
 }
 
@@ -1122,16 +1194,18 @@ fn serve_hung_agent(path: &Path, received: Arc<AtomicUsize>) {
                     return;
                 }
                 match session.recv_command().await {
-                    Ok((name, _)) if name == "guest-info" => {}
+                    Ok((name, _)) if name == GuestInfo::NAME => {}
                     _ => return,
                 }
-                let info = json!({"version":"11.1.3","supported_commands":[]});
-                if session.send_return(info).await.is_err() {
+                let mut info = GuestAgentInfo::new("11.1.3".into());
+                info.supported_commands = Some(vec![]);
+                session.set_version(11, 1, 3);
+                if session.send_reply::<GuestInfo>(&info).await.is_err() {
                     return;
                 }
                 while let Ok((name, _)) = session.recv_command().await {
-                    if name == "guest-ping" {
-                        let _ = session.send_return(json!({})).await;
+                    if name == GuestPing::NAME {
+                        let _ = session.send_reply::<GuestPing>(&()).await;
                     } else {
                         received.fetch_add(1, Ordering::SeqCst);
                     }

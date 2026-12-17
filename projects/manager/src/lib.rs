@@ -39,8 +39,9 @@ pub enum Error {
     /// A value for a QMP request could not be encoded for QEMU's release.
     #[error("cannot encode a QMP request: {0}")]
     Encode(#[from] qapi::EncodeError),
-    /// QMP/QGA protocol error.
-    #[error(transparent)]
+    /// QMP/QGA protocol error. A reply that does not decode is quoted in its
+    /// message, so the text here is cut short: the guest writes that reply.
+    #[error("{}", brief(.0))]
     Protocol(#[from] qapi_protocol::Error),
     /// I/O error.
     #[error(transparent)]
@@ -52,3 +53,14 @@ pub enum Error {
 
 /// Crate-level Result alias.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The message of `error` on one line of at most 1024 characters.
+fn brief(error: &qapi_protocol::Error) -> String {
+    let text = error.to_string();
+    let mut chars = text.chars().map(|c| if c.is_control() { ' ' } else { c });
+    let mut brief: String = chars.by_ref().take(1024).collect();
+    if chars.next().is_some() {
+        brief.push('…');
+    }
+    brief
+}

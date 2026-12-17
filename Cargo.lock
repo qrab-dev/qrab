@@ -800,7 +800,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2132,9 +2132,9 @@ dependencies = [
 
 [[package]]
 name = "qrab-qapi"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b6c6730f32f50c0087348df8fc7dc306007bd7eb589be1acdf4ca82728a98dc"
+checksum = "e52b41663bd746831dd16a1c33a00d4c7026e9b179439e28346cb6d9afc82de5"
 dependencies = [
  "qrab-qapi-core",
  "qrab-qapi-macros",
@@ -2144,9 +2144,9 @@ dependencies = [
 
 [[package]]
 name = "qrab-qapi-core"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd66ebbe7ad29c7ca1e51a42e5ec53d5bae6f8b410c0c7eee26cb4cbdde76f98"
+checksum = "2877c069cbdc2dc8b77654c03788d99a6f548fd86e2a0c2f81b716f232972606"
 dependencies = [
  "serde",
  "serde_json",
@@ -2155,9 +2155,9 @@ dependencies = [
 
 [[package]]
 name = "qrab-qapi-macros"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc528c0080f53f5d33aab781c447b1be9b24966b65e1734bb80058d7d4c76a13"
+checksum = "7e678b3fd9fe2c7d021715650cd8ec2212d37995378253a62f29a4735993f756"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2166,9 +2166,9 @@ dependencies = [
 
 [[package]]
 name = "qrab-qapi-protocol"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ddb97ffe9b7e496d3c9d5d304013e7f5c226961afbae2640a10fbab3de315f6"
+checksum = "c658282839f8fe6e70e2425bba4ee9b4436c773eccf5ae75e1d0045df608ca18"
 dependencies = [
  "getrandom 0.4.3",
  "memchr",
@@ -2415,7 +2415,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2472,7 +2472,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2908,10 +2908,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3415,7 +3415,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
